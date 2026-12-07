@@ -1,0 +1,51 @@
+{
+  "name": "perception",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "fetch-data": "node scripts/fetch-argoverse.mjs",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:node": "vitest run --project node",
+    "test:headless": "vitest run --project headless",
+    "typecheck:test": "tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@deck.gl/core": "10.0.0-alpha.3",
+    "@deck.gl/layers": "10.0.0-alpha.3",
+    "@loaders.gl/core": "5.0.5",
+    "@loaders.gl/images": "5.0.5",
+    "@loaders.gl/tables": "5.0.5",
+    "@luma-contributors/analysis": "file:../luma-contributors/modules/analysis",
+    "@luma.gl/core": "10.0.0",
+    "@luma.gl/engine": "10.0.0",
+    "@luma.gl/graph": "10.0.0",
+    "@luma.gl/shaders": "10.0.0",
+    "@math.gl/core": "5.0.6",
+    "@poopdeck.gl/core": "0.8.0",
+    "apache-arrow": "21.2.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.29.13",
+    "@rolldown/plugin-babel": "^0.3.1",
+    "@types/babel__core": "^7.20.5",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "@vitest/browser-playwright": "5.0.2",
+    "@webgpu/types": "0.1.69",
+    "babel-plugin-react-compiler": "^1.0.0",
+    "oxlint": "^1.94.0",
+    "playwright": "1.62.1",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "5.0.2"
+  }
+}

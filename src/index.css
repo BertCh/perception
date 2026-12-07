@@ -1,0 +1,362 @@
+:root {
+  --ground: #0b1016;
+  --surface: #121a23;
+  --surface-raised: #1a2531;
+  --line: #263442;
+  --text: #e6edf3;
+  --text-muted: #93a4b5;
+  --accent: #78ebd7;
+  --warning: #f2b45a;
+  --danger: #ff8a7a;
+
+  color: var(--text);
+  background: var(--ground);
+  font: 14px/1.4 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+}
+
+.app {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  height: 100%;
+}
+
+.masthead {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.masthead h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.masthead p {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.status {
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.status-running {
+  color: var(--accent);
+}
+
+.status-failed {
+  color: var(--danger);
+}
+
+/* Seven feeds in one row: six 4:3 frames and one 3:4, so widths follow 4/3 and 3/4. */
+.strip {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: #06090d;
+  border-bottom: 1px solid var(--line);
+}
+
+.feed {
+  position: relative;
+  flex: 16 1 0;
+  margin: 0;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface);
+}
+
+.feed.portrait {
+  flex: 9 1 0;
+  aspect-ratio: 3 / 4;
+}
+
+.feed canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.feed figcaption {
+  position: absolute;
+  left: 6px;
+  bottom: 5px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgb(6 9 13 / 72%);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.stage {
+  position: relative;
+  min-height: 0;
+}
+
+.scene {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.panel {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: 236px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgb(18 26 35 / 88%);
+  backdrop-filter: blur(8px);
+}
+
+.panel.comparisons {
+  left: auto;
+  right: 12px;
+  width: 304px;
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+}
+
+.comparison + .comparison {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.comparison summary {
+  display: block;
+  cursor: pointer;
+  list-style: none;
+}
+
+.comparison summary::-webkit-details-marker {
+  display: none;
+}
+
+.comparison .headline {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.comparison .headline strong {
+  font-weight: 600;
+}
+
+.comparison .headline strong::before {
+  content: '▸';
+  display: inline-block;
+  width: 14px;
+  color: var(--text-muted);
+}
+
+.comparison[open] .headline strong::before {
+  content: '▾';
+}
+
+.comparison .headline > span {
+  font-variant-numeric: tabular-nums;
+}
+
+.comparison .sources {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 0 14px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.comparison .sources code {
+  color: var(--accent);
+  font: 11px/1.4 ui-monospace, 'SF Mono', Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
+.comparison .readout {
+  margin: 6px 0 0 14px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.panel h2 {
+  margin: 12px 0 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.panel h2:first-child {
+  margin-top: 0;
+}
+
+.segmented {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.segmented button {
+  flex: 1;
+  padding: 5px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.segmented button + button {
+  border-left: 1px solid var(--line);
+}
+
+.segmented button.selected {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+/* Five sources do not fit one row of the panel: a three-column grid, ruled by its gaps. */
+.segmented.sources {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1px;
+  background: var(--line);
+}
+
+.segmented.sources button {
+  background: var(--surface);
+  border-left: 0;
+}
+
+.segmented.sources button.selected {
+  background: var(--surface-raised);
+}
+
+/* A last button alone on its row takes the row's empty cell too. */
+.segmented.sources button:last-child:nth-child(3n + 2) {
+  grid-column: span 2;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.toggle input {
+  accent-color: var(--accent);
+}
+
+.readout {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.readout div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+
+.readout dt {
+  color: var(--text-muted);
+}
+
+.readout dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.failure {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 24px;
+  color: var(--danger);
+  text-align: center;
+}
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.transport .play {
+  width: 72px;
+  padding: 6px 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.transport .play:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.transport input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.transport output {
+  min-width: 190px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.transport small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
