@@ -28,3 +28,18 @@ public/data
 
 # Vitest failure screenshots
 .vitest
+
+# Model checkpoints, wherever they land (licences differ from the code's; see DATA.md)
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.ckpt
+public/models
+
+# Secrets, caches and tool scratch
+.env
+.env.*
+*.tsbuildinfo
+coverage
+__pycache__
