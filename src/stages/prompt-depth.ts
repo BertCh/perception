@@ -7,7 +7,7 @@ import {prepareSparsePrompt, POSITIVE_DEPTH_WGSL} from '../models/prompt-depth/s
 import {PromptCarryScale, PromptSurfaceSupport} from '../models/prompt-depth/surface-support';
 import type {PromptDepthWeights} from '../models/prompt-depth/weights';
 import {WORK_PIXELS, type RigCamera} from '../perception/rig';
-import {DepthCarry, type DepthCarryPlacement, type DepthRaster} from './depth-carry';
+import {cameraMembershipFlags, DepthCarry, type DepthCarryPlacement, type DepthRaster} from './depth-carry';
 
 export {loadPromptDepthWeights, PROMPTDA_WEIGHTS_URL, type PromptDepthWeights} from '../models/prompt-depth/weights';
 
@@ -30,6 +30,8 @@ export type PromptDepthOptions = {
   surfaceFilter?: boolean;
   /** Camera indices partitioned into groups. Default: one group of every camera. */
   cameraGroups?: readonly (readonly number[])[];
+  /** Allow arbitrary camera subsets at playback time. */
+  cameraScheduling?: 'dynamic';
 };
 
 export class PromptDepthStage {
@@ -38,6 +40,8 @@ export class PromptDepthStage {
   readonly validity: Column<'uint32'>;
   /** Last completed prompt for each inferred camera, at the time it was inferred. */
   readonly completedPrompt?: DepthRaster;
+  /** Uncorrected warp of the last keys, after previewCarry in dynamic mode. */
+  readonly schedulePreview?: DepthRaster;
   readonly groupCount: number;
 
   private readonly groups: readonly (readonly number[])[];
@@ -48,6 +52,12 @@ export class PromptDepthStage {
   private readonly camera: Column<'uint32'>;
   private readonly cameraIndex = new Uint32Array(1);
   private readonly cameraGraphs: CompiledGPUCommandGraph<undefined>[] = [];
+  private readonly dynamic?: {
+    membership: Column<'uint32'>;
+    preview: CompiledGPUCommandGraph<undefined>;
+    carry: CompiledGPUCommandGraph<undefined>;
+    resolvePreview: CompiledGPUCommandGraph<undefined>;
+  };
 
   constructor(
     device: Device, id: string, inputs: PromptDepthInputs, weights: PromptDepthWeights, options: PromptDepthOptions = {}
@@ -66,6 +76,7 @@ export class PromptDepthStage {
     }
     this.groupCount = this.groups.length;
     const grouped = this.groupCount > 1;
+    const dynamic = options.cameraScheduling === 'dynamic';
     this.resources = new GPUResources(device);
     try {
       const raster = (name: string): DepthRaster => ({
@@ -77,7 +88,7 @@ export class PromptDepthStage {
       this.validity = output.validity;
       if (options.captureCompletedPrompt) this.completedPrompt = raster('completed-prompt-');
       const support = options.surfaceFilter ? new PromptSurfaceSupport(this.resources, id, inputs.rig) : undefined;
-      const estimate = support || grouped ? raster('estimate-') : output;
+      const estimate = support || grouped || dynamic ? raster('estimate-') : output;
       this.camera = this.resources.column(`${id}-camera`, 'uint32', 1);
       const epsilon = this.resources.column(`${id}-epsilon`, 'float32', 1, new Float32Array([1e-6]));
       const shards = weights.shards.map((shard, index) =>
@@ -97,7 +108,7 @@ export class PromptDepthStage {
       }
 
       const prompt = {depth: inputs.promptDepth, validity: inputs.promptValidity};
-      if (grouped) {
+      if (grouped || dynamic) {
         const carry = new DepthCarry(this.resources, id, inputs.rig, inputs.placement);
         this.carry = carry;
         const warped = raster('warped-');
@@ -116,10 +127,44 @@ export class PromptDepthStage {
           }
           return this.resources.compile(graph);
         };
-        for (const [group, members] of this.groups.entries()) {
-          this.outputGraphs.push(outputGraph(`${id}-output-${group}`, members, false));
+        if (grouped) {
+          for (const [group, members] of this.groups.entries()) {
+            this.outputGraphs.push(outputGraph(`${id}-output-${group}`, members, false));
+          }
         }
         this.refreshGraph = outputGraph(`${id}-refresh`, allCameras, true);
+        if (!grouped) this.outputGraphs.push(this.refreshGraph);
+        if (dynamic) {
+          this.schedulePreview = warped;
+          const membership = this.resources.column(`${id}-membership`, 'uint32', allCameras.length);
+          const carriedValidity = this.resources.column(`${id}-carried-only-validity`, 'uint32', allPixels);
+          const preview = new StageGraph(device, {id: `${id}-preview`});
+          carry.addPreview(preview, warped, 'nan');
+          const dynamicOutput = (name: string, reusePreview: boolean) => {
+            const graph = new StageGraph(device, {id: name});
+            support?.addEvidence(graph, name, prompt);
+            if (support) addPromptOutput(graph, `${name}-key-support`, estimate, fresh, support);
+            carry.add(graph, membership, fresh, warped, 'nan', reusePreview);
+            // The correction only votes on carried cameras. A masked view lets it keep its
+            // existing shader and leaves its identity scale in place for freshly inferred ones.
+            addKernel(graph, {
+              id: `${name}-mask-fresh`,
+              invocationCount: allPixels,
+              bindings: [['membership', membership], ['validity', warped.validity], ['carried', carriedValidity, 'write']],
+              body: `carried[index] = select(validity[index], 0u, membership[index / ${WORK_PIXELS}u] != 0u);`
+            });
+            const membersWGSL = `const MEMBERS = array<bool, ${allCameras.length}>(${allCameras.map(() => false).join(', ')});`;
+            correction.add(graph, name, prompt, {depth: warped.depth, validity: carriedValidity}, membersWGSL);
+            addPromptOutput(graph, name, warped, output, support, {scale: correction.scale, membership});
+            return this.resources.compile(graph);
+          };
+          this.dynamic = {
+            membership,
+            preview: this.resources.compile(preview),
+            carry: dynamicOutput(`${id}-dynamic-carry`, false),
+            resolvePreview: dynamicOutput(`${id}-resolve-preview`, true)
+          };
+        }
       } else if (support) {
         const name = `${id}-surface`;
         const graph = new StageGraph(device, {id: name});
@@ -148,6 +193,21 @@ export class PromptDepthStage {
     }
     for (const group of this.groups) this.estimateCameras(group);
     this.resources.submit(this.refreshGraph, 'prompt-depth-refresh');
+  }
+
+  /** Publishes an all-camera warp into schedulePreview for pre-inference signals. */
+  previewCarry(): void {
+    if (!this.dynamic) throw new Error('Enable dynamic camera scheduling to preview carry');
+    this.resources.submit(this.dynamic.preview, 'prompt-depth-preview');
+  }
+
+  /** Infers this subset, then applies the usual current prompt corrections to carried cameras. */
+  runCameras(cameras: readonly number[], {reusePreview = false} = {}): void {
+    if (!this.dynamic) throw new Error('Enable dynamic camera scheduling to select cameras');
+    const flags = cameraMembershipFlags(this.cameraGraphs.length, cameras);
+    this.estimateCameras(cameras);
+    this.dynamic.membership.buffer.write(flags);
+    this.resources.submit(reusePreview ? this.dynamic.resolvePreview : this.dynamic.carry, 'prompt-depth-output');
   }
 
   /** Forgets keys so later group runs cannot carry estimates from before a seek. */
@@ -225,8 +285,10 @@ function addPromptOutput(
   source: DepthRaster,
   output: DepthRaster,
   support?: PromptSurfaceSupport,
-  carried?: {scale: Column<'float32'>; membersWGSL: string}
+  carried?: {scale: Column<'float32'>} & ({membersWGSL: string} | {membership: Column<'uint32'>})
 ): void {
+  const dynamic = carried && 'membership' in carried;
+  const isCarried = dynamic ? 'membership[camera] == 0u' : '!MEMBERS[camera]';
   addKernel(graph, {
     id: `${id}-publish-prompt-depth`,
     invocationCount: source.depth.length,
@@ -234,9 +296,10 @@ function addPromptOutput(
       ['source', source.depth], ['sourceValidity', source.validity],
       ['depth', output.depth, 'write'], ['validity', output.validity, 'write'],
       ...(support?.bindings ?? []),
-      ...(carried ? [['scale', carried.scale]] as const : [])
+      ...(carried ? [['scale', carried.scale]] as const : []),
+      ...(dynamic && support ? [['membership', carried.membership]] as const : [])
     ],
-    declarations: (support?.declarations ?? '') + (carried?.membersWGSL ?? '') + POSITIVE_DEPTH_WGSL,
+    declarations: (support?.declarations ?? '') + (carried && 'membersWGSL' in carried ? carried.membersWGSL : '') + POSITIVE_DEPTH_WGSL,
     body: /* wgsl */ `
       let camera = index / ${WORK_PIXELS}u;
       let local = index % ${WORK_PIXELS}u;
@@ -246,7 +309,7 @@ function addPromptOutput(
       ${support ? /* wgsl */ `
       // Fresh estimates were already masked before recording their key. Carried estimates
       // need current-frame support after warp, hole fill and correction.
-      if (valid${carried ? ' && !MEMBERS[camera]' : ''}) { valid = supported(camera, local, value); }` : ''}
+      if (valid${carried ? ` && ${isCarried}` : ''}) { valid = supported(camera, local, value); }` : ''}
       depth[index] = select(bitcast<f32>(0x7fc00000u | local), value, valid);
       validity[index] = u32(valid);
     `
