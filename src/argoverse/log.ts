@@ -14,6 +14,7 @@ import {
   invertPoseRecord,
   quaternionToRotation
 } from '@luma-contributors/analysis/analysis-core';
+import {readOnlineMapLaserNumbers} from '../stages/online-map-lidar';
 import {widenHalfFloats} from './half-float';
 
 /** Row-major 3 × 4 rigid transform `[R | t]`, the toolkit's pose record, in float64. */
@@ -61,6 +62,7 @@ export type LidarSweep = {
   /** Packed xyz in the ego frame at the sweep reference time, in metres. */
   positions: Float32Array;
   intensities: Uint8Array;
+  laserNumbers?: Uint8Array;
 };
 
 export type LogManifest = {
@@ -166,6 +168,7 @@ export class ArgoverseLog {
   private readonly base: string;
   private readonly poseTimestamps: BigInt64Array;
   private readonly egoToCity: Pose[];
+  private readonly sensorToEgo = new Map<string, Pose>();
 
   private constructor(
     base: string,
@@ -187,7 +190,7 @@ export class ArgoverseLog {
     const first = this.getEgoToCity(this.sweepTimestamps[0]);
     this.localOrigin = [first[3], first[7], first[11]];
 
-    const sensorToEgo = new Map<string, Pose>();
+    const {sensorToEgo} = this;
     const sensorNames = getColumn(extrinsics, 'sensor_name');
     for (const [row, pose] of getPoses(extrinsics).entries()) {
       sensorToEgo.set(String(sensorNames.get(row)), pose);
@@ -248,6 +251,12 @@ export class ArgoverseLog {
     return calibration;
   }
 
+  getLidarOrigin(sensor = 'up_lidar'): readonly [number, number, number] {
+    const pose = this.sensorToEgo.get(sensor);
+    if (!pose) throw new Error(`LiDAR sensor ${sensor} has no extrinsic calibration`);
+    return [pose[3], pose[7], pose[11]];
+  }
+
   /** Ego pose in the city frame at the pose sample nearest to the timestamp. */
   getEgoToCity(timestampNanoseconds: bigint): Pose {
     return this.egoToCity[findNearestIndex(this.poseTimestamps, timestampNanoseconds)];
@@ -303,7 +312,8 @@ export class ArgoverseLog {
       intensities.set((chunk.values as Uint8Array).subarray(0, chunk.length), row);
       row += chunk.length;
     }
-    return {timestampNanoseconds, pointCount: table.numRows, positions, intensities};
+    const laserNumbers = readOnlineMapLaserNumbers(table, table.numRows);
+    return {timestampNanoseconds, pointCount: table.numRows, positions, intensities, ...(laserNumbers ? {laserNumbers} : {})};
   }
 
   /** Decodes one camera frame, resampled to the given size during decode. */

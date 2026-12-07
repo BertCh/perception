@@ -9,12 +9,12 @@ import {OdometryStage} from '../src/stages/odometry';
 import {composePoses, getRotationAngle, invertPose, scoreTrajectory} from '../src/stages/odometry-trajectory';
 import {gridForTrajectory, ONLINE_MAP_CELL_SIZE, ONLINE_MAP_RANGE, OnlineMapStage, type OnlineMapSnapshot, type OnlineMapSummary} from '../src/stages/online-map';
 import type {MapXY} from '../src/stages/online-map-grid';
-import {loadOnlineMapLaserNumbers} from '../src/stages/online-map-lidar';
+import {packOnlineMapReflectance} from '../src/stages/online-map-lidar';
 import {OnlineMapProfiles} from '../src/stages/online-map-profiles';
 import {packOnlineMapReference} from '../src/stages/online-map-reference';
 import {createObjectInputs, writeObjectFrame} from './objects.support';
 import {writeOnlineMapImages} from './online-map.support';
-import {collectGPUErrors, createTestDevice, LOG_URL, openMirroredLog, readWords} from './support/gpu';
+import {collectGPUErrors, createTestDevice, openMirroredLog, readWords} from './support/gpu';
 
 const log = await openMirroredLog();
 if (!log) console.warn('online-map.real: skipped, no Argoverse mirror at public/data/av2/.');
@@ -170,7 +170,9 @@ it.skipIf(!log)('reconstructs all mirrored sweeps with recorded poses and with L
       const inputs = createObjectInputs(resources);
       const objects = new ObjectStage(device, inputs);
       const odometry = new OdometryStage(device, inputs);
-      const mapInputs = {...inputs, groundMask: objects.groundMask};
+      const reflectanceWords = new Uint32Array(Math.ceil(inputs.points.length / 2));
+      const lidarReflectance = resources.column('online-map-test-reflectance', 'uint32', reflectanceWords.length);
+      const mapInputs = {...inputs, lidarReflectance, groundMask: objects.groundMask};
       const chainedPoses: Pose[] = [];
       const poseRuns = [
         {name: 'recorded', poses: recordedPoses},
@@ -194,7 +196,6 @@ it.skipIf(!log)('reconstructs all mirrored sweeps with recorded poses and with L
         let rejectedSteps = 0;
         const steps: (Pose | null)[] = [];
         const decodeTimes: number[] = [];
-        const metadataTimes: number[] = [];
         const smrfAndObjectTimes: number[] = [];
         const odometryTimes: number[] = [];
         const profileTimes: number[] = [];
@@ -204,11 +205,11 @@ it.skipIf(!log)('reconstructs all mirrored sweeps with recorded poses and with L
           const decodeStart = performance.now();
           const sweep = await log.loadSweep(index);
           decodeTimes.push(performance.now() - decodeStart);
-          const metadataStart = performance.now();
-          const laserNumbers = await loadOnlineMapLaserNumbers(LOG_URL, sweep.timestampNanoseconds, sweep.pointCount);
+          const {laserNumbers} = sweep;
           if (!laserNumbers) throw new Error('The real online map test needs the mirror’s laser_number column');
-          metadataTimes.push(performance.now() - metadataStart);
-          const reflectance = {intensities: sweep.intensities, laserNumbers};
+          const count = Math.min(sweep.pointCount, inputs.points.length);
+          packOnlineMapReflectance(reflectanceWords, sweep, count);
+          lidarReflectance.buffer.write(reflectanceWords.subarray(0, Math.ceil(count / 2)));
           writeObjectFrame(inputs, {
             frameIndex: index, timestampMicroseconds: sweep.timestampNanoseconds / 1000n,
             positions: sweep.positions, egoToLocal: recordedPoses[index]
@@ -234,7 +235,7 @@ it.skipIf(!log)('reconstructs all mirrored sweeps with recorded poses and with L
 
           for (const run of runs) {
             const accumulateStart = performance.now();
-            run.stage.run(reflectance, run.poses[index]);
+            run.stage.run(sweep, run.poses[index]);
             if (run.phase === 0) {
               await queue.onSubmittedWorkDone();
               run.times.push(performance.now() - accumulateStart);
@@ -256,7 +257,6 @@ it.skipIf(!log)('reconstructs all mirrored sweeps with recorded poses and with L
           referenceCrosswalks: reference.crosswalks.length, groundHeightRasterMirrored: false,
           reflectanceCalibration: 'running per-laser and 5 m range medians, with sweep range fallback',
           decode: timing(decodeTimes), smrfAndObjects: timing(smrfAndObjectTimes), odometry: timing(odometryTimes),
-          laserMetadataDecode: timing(metadataTimes),
           cpuProfilesIncludingMaskReadback: timing(profileTimes),
           replayMs: performance.now() - start, rejectedSteps,
           odometryStepTranslationMetres: {mean: stepScore.meanTranslationError, max: stepScore.maximumTranslationError},

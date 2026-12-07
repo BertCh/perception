@@ -63,11 +63,27 @@ fn squaredLength(value: vec3f) -> f32 {
 }
 `;
 
+function packedCoverage(count: number, clusterSize: number): number {
+  return Math.min(1, f32(f32(count) / f32(f32(clusterSize) * f32(FULL_COVERAGE))));
+}
+
+/** Round on the CPU once so a GPU's division error cannot admit below-floor coverage. */
+function minimumCameraSamples(clusterSize: number): number {
+  if (clusterSize === 0) return MIN_SAMPLES;
+  const floor = f32(CAMERA_FLOOR);
+  let count = Math.max(MIN_SAMPLES, Math.ceil(clusterSize * FULL_COVERAGE * CAMERA_FLOOR));
+  while (count > MIN_SAMPLES && packedCoverage(count - 1, clusterSize) >= floor) count--;
+  while (packedCoverage(count, clusterSize) < floor) count++;
+  return count;
+}
+
 export function cameraClusterStatistics(
   samples: readonly SceneFlowVector[], clusterSize: number
 ): CameraClusterStatistics {
   const usable = samples.map(packedVector).filter(sample => f32(Math.sqrt(squaredLength(sample))) <= CAMERA_LIMIT);
-  if (usable.length < MIN_SAMPLES || clusterSize === 0) return {mean: [0, 0, 0], weight: 0};
+  if (!Number.isSafeInteger(clusterSize) || clusterSize <= 0 || usable.length < minimumCameraSamples(clusterSize)) {
+    return {mean: [0, 0, 0], weight: 0};
+  }
   // Match the bounded fixed-point moments used for the GPU atomic accumulation.
   const sum = [0, 0, 0];
   let energy = 0;
@@ -80,7 +96,7 @@ export function cameraClusterStatistics(
   const mean: SceneFlowVector = [f32(f32(sum[0]) / divisor), f32(f32(sum[1]) / divisor), f32(f32(sum[2]) / divisor)];
   const meanEnergy = f32(f32(energy) / f32(count * ENERGY_QUANTISATION));
   const scatter = f32(Math.sqrt(Math.max(0, f32(meanEnergy - squaredLength(mean)))));
-  const coverage = Math.min(1, f32(count / f32(f32(clusterSize) * f32(FULL_COVERAGE))));
+  const coverage = packedCoverage(usable.length, clusterSize);
   const weight = f32(coverage / f32(1 + f32(scatter / SCATTER_SCALE)));
   return {mean, weight};
 }
@@ -144,6 +160,8 @@ export class FusedSceneFlowStage {
       };
       const moments = column('scene-flow-fusion-moments', 'uint32', detections * STATS_WORDS);
       const cluster = column('scene-flow-fusion-cluster-confidence', 'float32x4', detections);
+      const minimumSamples = column('scene-flow-fusion-minimum-camera-samples', 'uint32', points + 1,
+        Uint32Array.from({length: points + 1}, (_, clusterSize) => minimumCameraSamples(clusterSize)));
       const candidates = column('scene-flow-fusion-camera-candidates', 'float32x4', points);
       const graph = new StageGraph(device, {id: `fused-scene-flow-${lidar.compensationPoses}`});
       addKernel(graph, {
@@ -184,7 +202,7 @@ candidates[candidate+3u] = 1.0;
       addKernel(graph, {
         id: 'scene-flow-fusion-cluster-confidence',
         invocationCount: detections,
-        bindings: [['moments', moments], ['cluster', cluster, 'write']],
+        bindings: [['moments', moments], ['minimumSamples', minimumSamples], ['cluster', cluster, 'write']],
         declarations: SQUARED_LENGTH_WGSL,
         body: /* wgsl */ `
 let base = index * ${STATS_WORDS}u;
@@ -192,13 +210,14 @@ let count = moments[base+1u];
 let row = 4u * index;
 var mean = vec3f(0.0);
 var weight = 0.0;
-if (count >= ${MIN_SAMPLES}u) {
+if (count >= minimumSamples[moments[base]]) {
   mean = vec3f(
     f32(bitcast<i32>(moments[base+2u])), f32(bitcast<i32>(moments[base+3u])), f32(bitcast<i32>(moments[base+4u]))
   ) / (f32(count) * ${VECTOR_QUANTISATION}.0);
   let energy = f32(moments[base+5u]) / (f32(count) * ${ENERGY_QUANTISATION}.0);
   let scatter = sqrt(max(0.0, energy - squaredLength(mean)));
-  weight = min(1.0, f32(count) / (f32(moments[base]) * ${FULL_COVERAGE})) / (1.0 + scatter / ${SCATTER_SCALE});
+  let coverage = clamp(f32(count) / (f32(moments[base]) * ${FULL_COVERAGE}), ${CAMERA_FLOOR}, 1.0);
+  weight = coverage / (1.0 + scatter / ${SCATTER_SCALE});
 }
 cluster[row] = mean.x;
 cluster[row+1u] = mean.y;

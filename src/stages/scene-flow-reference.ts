@@ -12,7 +12,7 @@ import {addKernel, GPUResources, StageGraph, type Column} from '../gpu/resources
 import {composePoses, getStep, invertPose} from './odometry-trajectory';
 import {getSweepSeconds, SCENE_FLOW_FINITE_WGSL} from './scene-flow-ego-motion';
 import {
-  isDynamicSceneFlow, SCENE_FLOW_CLASS_CODE, SCENE_FLOW_DYNAMIC_SPEED,
+  isDynamicPackedSceneFlow, SCENE_FLOW_CLASS_CODE, SCENE_FLOW_PACKED_SPEED_WGSL,
   type SceneFlowClassCode, type SceneFlowVector
 } from './scene-flow-metrics';
 
@@ -60,22 +60,36 @@ export function transformSceneFlowPoint(pose: ArrayLike<number>, [x, y, z]: Scen
   ];
 }
 
+function packDisplacement(currentToPreviousSurface: Float64Array): Float32Array {
+  // For the previous position R*p+t, compute [(I-R) | -t] before narrowing to preserve small motion.
+  return Float32Array.from(currentToPreviousSurface, (value, word) =>
+    Number(word === 0 || word === 5 || word === 10) - value);
+}
+
+function transformPackedPoint(pose: ArrayLike<number>, point: SceneFlowVector): SceneFlowVector {
+  const f32 = Math.fround;
+  const [x, y, z] = point;
+  const row = (base: number) =>
+    f32(f32(f32(f32(pose[base] * x) + f32(pose[base + 1] * y)) + f32(pose[base + 2] * z)) + pose[base + 3]);
+  return [row(0), row(4), row(8)];
+}
+
 export function sceneFlowReferenceAt(
   point: SceneFlowVector, ground: boolean, boxes: readonly SceneFlowReferenceBox[], seconds: number
 ): {classCode: SceneFlowClassCode; flow: SceneFlowVector} {
-  const [x, y] = point;
-  if (ground || !point.every(Number.isFinite) || Math.abs(x) >= HALF_RANGE || Math.abs(y) >= HALF_RANGE ||
+  const packedPoint: SceneFlowVector = [Math.fround(point[0]), Math.fround(point[1]), Math.fround(point[2])];
+  const [x, y] = packedPoint;
+  if (ground || !packedPoint.every(Number.isFinite) || Math.abs(x) >= HALF_RANGE || Math.abs(y) >= HALF_RANGE ||
       (x > EGO_BOX.rear && x < EGO_BOX.front && Math.abs(y) < EGO_BOX.halfWidth)) {
     return {classCode: SCENE_FLOW_CLASS_CODE.invalid, flow: ZERO};
   }
   for (const box of boxes) {
-    const local = transformSceneFlowPoint(box.egoToBox, point);
-    if (!local.every((coordinate, axis) => Math.abs(coordinate) <= box.size[axis] / 2)) continue;
+    const local = transformPackedPoint(Float32Array.from(box.egoToBox), packedPoint);
+    if (!local.every((coordinate, axis) => Math.abs(coordinate) <= Math.fround(box.size[axis] / 2))) continue;
     if (!box.currentToPreviousSurface) return {classCode: SCENE_FLOW_CLASS_CODE.invalid, flow: ZERO};
-    const then = transformSceneFlowPoint(box.currentToPreviousSurface, point);
-    const flow: SceneFlowVector = [point[0] - then[0], point[1] - then[1], point[2] - then[2]];
+    const flow = transformPackedPoint(packDisplacement(box.currentToPreviousSurface), packedPoint);
     return {
-      classCode: isDynamicSceneFlow(flow, seconds)
+      classCode: isDynamicPackedSceneFlow(flow, seconds)
         ? SCENE_FLOW_CLASS_CODE.foregroundDynamic : SCENE_FLOW_CLASS_CODE.foregroundStatic,
       flow
     };
@@ -123,7 +137,7 @@ export class SceneFlowReferenceStage {
           ['boxes', this.boxData], ['boxCount', this.boxCount], ['seconds', this.columns.seconds],
           ['flow', this.columns.flow, 'write'], ['classCodes', this.columns.classCodes, 'write']
         ],
-        declarations: SCENE_FLOW_FINITE_WGSL + /* wgsl */ `
+        declarations: SCENE_FLOW_FINITE_WGSL + SCENE_FLOW_PACKED_SPEED_WGSL + /* wgsl */ `
 fn applyBoxTransform(base: u32, position: vec3f) -> vec3f {
   let p = vec4f(position, 1);
   return vec3f(
@@ -152,7 +166,7 @@ for (var box = 0u; box < boxCount[0]; box++) {
       flow[row+1u] = motion.y;
       flow[row+2u] = motion.z;
       classCodes[index] = select(${SCENE_FLOW_CLASS_CODE.foregroundStatic}u, ${SCENE_FLOW_CLASS_CODE.foregroundDynamic}u,
-        length(motion) > seconds[0] * ${SCENE_FLOW_DYNAMIC_SPEED});
+        isDynamicPackedSceneFlow(motion, seconds[0]));
     }
     return;
   }
@@ -184,11 +198,7 @@ classCodes[index] = ${SCENE_FLOW_CLASS_CODE.background}u;
       packed.set(box.size.map(value => value / 2), base + 12);
       if (box.currentToPreviousSurface) {
         packed[base + 15] = 1;
-        // For the affine previous position R*p+t, pack [(I-R) | -t] in float64
-        // before narrowing. The GPU then evaluates the small displacement directly.
-        const displacement = box.currentToPreviousSurface.map((value, word) =>
-          Number(word === 0 || word === 5 || word === 10) - value);
-        packed.set(displacement, base + 16);
+        packed.set(packDisplacement(box.currentToPreviousSurface), base + 16);
       }
     }
     if (packed.length) this.boxData.buffer.write(packed);

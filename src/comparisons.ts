@@ -4,12 +4,19 @@ import type {DepthMetrics} from './perception/pipeline';
 import type {DrivableSummary} from './stages/drivable';
 import {MINIMUM_INTERIOR_POINTS, type OccupiedObjectsSummary} from './stages/occupied-objects';
 import type {FlowSummary} from './stages/flow';
+import type {OnlineMapSummary} from './stages/online-map';
+import type {PoseSource} from './feature-options';
 import type {FusionSummary} from './stages/fusion';
 import type {LearnedCameraSummary} from './stages/learned-source';
 import type {ObjectSummary} from './stages/objects';
 import type {OdometryStep} from './stages/odometry';
 import type {TrajectoryScore} from './stages/odometry-trajectory';
 import type {Route, RouteScore} from './stages/route';
+import type {DynamicOccupancyMetrics} from './stages/dynamic-occupancy-reference';
+import {INFERENCE_WEIGHTS, inferenceForceAge} from './stages/inference-schedule';
+import type {InferenceDecision} from './stages/learned-schedule';
+import type {SceneFlowProvenance} from './stages/scene-flow-camera';
+import type {SceneFlowEvaluationStage} from './stages/scene-flow-evaluation';
 
 /** One toolkit capability beside the Argoverse data it is checked against. */
 export type Comparison = {
@@ -397,5 +404,261 @@ export function getLearnedComparison(
           }
         ]
       : [{label: 'Status', value: anchor === 'stereo' ? 'Select “Learned” to run' : 'Select “Learned + LiDAR” to run', hint: `${model} runs only while its source is on display: it costs tens to hundreds of milliseconds per camera.`}]
+  };
+}
+
+export function getInferenceScheduleComparison(
+  decision: InferenceDecision,
+  rigLabels: readonly string[]
+): Comparison {
+  const total = rigLabels.length;
+  const forceAge = inferenceForceAge(total, decision.k);
+  const {cameras, priorities, refreshReason} = decision;
+  const contribution = (value: number, weight: number) =>
+    (weight * (Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0)).toFixed(3);
+  return {
+    id: 'inference-schedule',
+    title: 'Inference schedule',
+    toolkit: 'GPU signal kernels · MoGe-2 or PromptDA',
+    reference: 'Motion-stereo depth or LiDAR prompt returns',
+    metrics: [
+      {
+        label: 'Cameras inferred',
+        value: refreshReason
+          ? `${total} / ${total} · full refresh`
+          : `${cameras.length} / ${total} · ${cameras.map(camera => rigLabels[camera]).join(', ')}`,
+        hint: refreshReason
+          ? `Full refresh due to ${refreshReason}. Every camera gets a fresh key for this frame.`
+          : `Budget of ${decision.k} cameras. At age ${forceAge} frames, a camera takes priority over content scores.`
+      },
+      ...rigLabels.map((label, camera) => {
+        const priority = priorities.find(each => each.camera === camera);
+        if (refreshReason) return {label, value: 'Ran · refresh', hint: 'A fresh key was measured on this frame.'};
+        if (!priority) return {label, value: MISSING, hint: 'No priority was measured for this camera.'};
+        const {age, score, signals, forced} = priority;
+        const weights = INFERENCE_WEIGHTS;
+        const weighted = [
+          `age ${contribution(age / forceAge, weights.age)}`,
+          `holes ${contribution(signals.holeFraction, weights.holeFraction)}`,
+          `near holes ${contribution(signals.nearHoleFraction, weights.nearHoleFraction)}`,
+          `image change ${contribution(signals.imageChange, weights.imageChange)}`,
+          `disagreement ${contribution(signals.disagreement, weights.disagreement)} (evidence coverage ${formatShare(signals.evidenceFraction, 1)})`
+        ];
+        if (Number.isFinite(signals.evidenceHoleFraction)) {
+          weighted.push(`evidence holes ${contribution(signals.evidenceHoleFraction, weights.evidenceHoleFraction)}`);
+        }
+        return {
+          label,
+          value: cameras.includes(camera) ? (forced ? 'Ran · deadline' : 'Ran · priority') : 'Carried',
+          hint: `Age ${age} frames, score ${score.toFixed(3)}. Score weights contribute ${weighted.join(' · ')}.`
+        };
+      })
+    ]
+  };
+}
+
+export type DynamicOccupancyReport = ReturnType<DynamicOccupancyMetrics['summarize']>;
+
+export function getDynamicOccupancyComparison(
+  report: DynamicOccupancyReport,
+  poseSource: 'recorded' | 'odometry'
+): Comparison {
+  const {occupancy, velocity, forecast} = report;
+  const share = (value: number | null) => value === null ? MISSING : formatShare(value, 1);
+  const speed = (value: number | null) => formatNumber(value ?? NaN, 2, ' m/s');
+  return {
+    id: 'dynamic-occupancy',
+    title: 'Persistent occupancy and flow',
+    toolkit: 'GPUVolumeOccupancyFusion · GPURasterReprojection · GPURasterDenseDisplacement',
+    reference: 'Argoverse boxes and tracks · HD map',
+    metrics: [
+      {
+        label: 'Ego poses',
+        value: poseSource === 'recorded' ? 'Recorded' : 'LiDAR odometry',
+        hint: `Pose source used to carry the grid forward. Scores aggregate ${report.frames} ${report.frames === 1 ? 'sweep' : 'sweeps'} since the last restart.`
+      },
+      {
+        label: 'Annotated objects occupied',
+        value: share(occupancy.objectRecall),
+        hint: `${occupancy.foundObjects} of ${occupancy.eligibleObjects} in-grid annotated objects with at least ${MINIMUM_INTERIOR_POINTS} LiDAR returns have an occupied cell.`
+      },
+      {
+        label: 'Occupied road within boxes',
+        value: share(occupancy.occupiedRoadShareInBoxes),
+        hint: 'Share of occupied drivable cells inside an annotated footprint.'
+      },
+      {
+        label: 'Drivable free / unknown / occupied',
+        value: [occupancy.drivableFree, occupancy.drivableUnknown, occupancy.drivableOccupied].map(share).join(' / '),
+        hint: 'Shares of all cells in the HD map drivable mask.'
+      },
+      {
+        label: 'Observed grid',
+        value: share(occupancy.observedGridShare),
+        hint: 'Share of grid cells with a valid occupancy state.'
+      },
+      {
+        label: 'Moving footprint occupied',
+        value: share(velocity.movingCoverage.occupiedFootprintShare),
+        hint: 'Share of cells within moving annotated boxes that are occupied and scored for velocity.'
+      },
+      {
+        label: 'Moving-cell / moving-object median EPE',
+        value: [velocity.movingCells.median, velocity.movingObjects.median].map(speed).join(' / '),
+        hint: 'Median vector error against annotated track velocity, per occupied cell and for one median velocity per scored box-sweep.'
+      },
+      {
+        label: 'Static-box median EPE',
+        value: speed(velocity.staticBoxCells.median),
+        hint: 'Median velocity vector error on occupied cells in static annotated boxes.'
+      },
+      {
+        label: 'Static false motion',
+        value: share(velocity.staticFalseMotion),
+        hint: 'Share of occupied cells outside moving boxes that are marked dynamic.'
+      },
+      ...forecast.flatMap(stats => [
+        {label: 'all tracks', scores: stats},
+        {label: 'tracks with current occupancy', scores: stats.withCurrentOccupancy}
+      ].map(({label, scores}) => ({
+        label: `${stats.horizon} s forecast · ${label}`,
+        value: `${share(scores.recall)} / ${share(scores.iou)} · stationary ${share(scores.baselineRecall)} / ${share(scores.baselineIoU)}`,
+        hint: 'Recall and intersection over union for forecast cells above 0.5 probability against future moving-box footprints, beside the scores if current occupancy stays in place.'
+      })))
+    ]
+  };
+}
+
+export type SceneFlowReadout = Awaited<ReturnType<SceneFlowEvaluationStage['readSummary']>> & {variant: string};
+
+export function getSceneFlowComparison(
+  summary?: SceneFlowReadout,
+  variant?: {variant: string} & Pick<SceneFlowProvenance, 'compensationPoses'> & Partial<Pick<SceneFlowProvenance, 'depthPoses'>>
+): Comparison {
+  const missing = '—';
+  const details = summary ?? variant;
+  const metres = (value?: number | null) => value == null || !Number.isFinite(value) ? missing : formatNumber(value, 3, ' m');
+  const share = (value?: number | null) => value == null || !Number.isFinite(value) ? missing : formatShare(value, 1);
+  return {
+    id: 'scene-flow',
+    title: details ? `3D scene flow · ${details.variant}` : '3D scene flow',
+    toolkit: 'GPURasterSceneFlow · GPUPointCloudICP',
+    reference: 'Argoverse 2 box tracks and recorded ego motion',
+    metrics: [
+      {
+        label: 'Depth poses / compensation',
+        value: details ? `${details.depthPoses ?? missing} / ${details.compensationPoses}` : missing,
+        hint: 'Pose source used to estimate raster depth and pose source used to remove inter-sweep ego motion. Camera poses use the recorded capture-to-sweep bridge.'
+      },
+      {
+        label: 'EPE 3-way',
+        value: metres(summary?.epe3Way),
+        hint: 'Mean of the available foreground-static, foreground-dynamic and background EPEs, giving each represented class equal weight.'
+      },
+      {
+        label: 'FG static / dynamic / BG EPE',
+        value: [summary?.epe.foregroundStatic, summary?.epe.foregroundDynamic, summary?.epe.background].map(metres).join(' / '),
+        hint: 'Mean Euclidean vector error in metres per sweep on covered returns in each class. Foreground comes from box tracks. Reference speed above 0.5 m/s is dynamic.'
+      },
+      {
+        label: 'Coverage',
+        value: share(summary?.coverage),
+        hint: summary
+          ? `${summary.covered.toLocaleString()} of ${summary.evaluated.toLocaleString()} evaluated LiDAR returns have a valid estimate.`
+          : 'Fraction of evaluated LiDAR returns with a valid estimate.'
+      },
+      {
+        label: 'Dynamic accuracy / covered',
+        value: `${share(summary?.dynamicAccuracy)} / ${share(summary?.dynamicAccuracyCovered)}`,
+        hint: 'Fraction of reference-dynamic returns predicted above 0.5 m/s, first over all evaluated dynamic returns and then over those with an estimate.'
+      },
+      {
+        label: 'Static accuracy / covered',
+        value: `${share(summary?.staticAccuracy)} / ${share(summary?.staticAccuracyCovered)}`,
+        hint: 'Fraction of foreground-static and background returns predicted at or below 0.5 m/s, first over all such evaluated returns and then over those with an estimate.'
+      },
+      {
+        label: 'Colour by speed',
+        value: 'Slate → cyan → orange',
+        hint: 'Slate marks static returns, cyan marks motion just above 0.5 m/s and orange marks speeds of 8 m/s or more. Muted grey marks returns without flow. Camera mode shows the selected depth cloud.'
+      }
+    ]
+  };
+}
+
+export function getOnlineMapComparison(
+  summary: OnlineMapSummary | null, poseSource: PoseSource, frameIndex?: number, gridCells = 0
+): Comparison {
+  const share = (value?: number) => value !== undefined && Number.isFinite(value) ? formatShare(value, 1) : MISSING;
+  const metres = (value?: number) => formatNumber(value ?? NaN, 3, ' m');
+  const count = (value?: number) => value !== undefined && Number.isFinite(value) ? value.toLocaleString() : MISSING;
+  const coverage = summary && Number.isFinite(summary.observedCells) && Number.isFinite(gridCells)
+    ? formatShare(summary.observedCells, gridCells)
+    : MISSING;
+  const markings = summary?.agreement?.markings;
+  const curbs = summary?.agreement?.curbs;
+  const elevation = summary?.agreement?.elevation;
+  return {
+    id: 'online-map',
+    title: 'Online HD map',
+    toolkit: 'GPUTerrainDerivatives · GPURasterRankFilter · GPURasterSkeleton · GPULineSimplification · GPUPerceptionMetrics',
+    reference: 'Argoverse painted lane boundaries, crosswalks, drivable edges and vector-map elevations',
+    metrics: [
+      {
+        label: 'Ego poses',
+        value: poseSource === 'recorded' ? 'Recorded' : 'LiDAR odometry',
+        hint: 'Pose source used to place successive LiDAR sweeps in the local map.'
+      },
+      {
+        label: 'Extracted at sweep',
+        value: summary && frameIndex !== undefined ? count(frameIndex + 1) : MISSING,
+        hint: 'One-based log sweep of the latest completed map. Scores and layers use this snapshot.'
+      },
+      {
+        label: 'Accumulated sweeps',
+        value: count(summary?.sweepCount),
+        hint: 'Sweeps in the snapshot since the accumulation restarted.'
+      },
+      {
+        label: 'Observed grid / road cells',
+        value: summary ? `${count(summary.observedCells)} (${coverage}) / ${count(summary.roadCells)}` : MISSING,
+        hint: 'Grid cells with observed elevation and cells on the reconstructed road surface.'
+      },
+      {
+        label: 'Lane Chamfer / capped',
+        value: `${metres(markings?.chamfer)} / ${metres(markings?.truncatedChamfer)}`,
+        hint: 'Mean of the two directed nearest distances between sampled lane markings and painted reference lines on observed cells. The second metric caps each distance at 1 m.'
+      },
+      {
+        label: 'Lane precision / recall within 0.5 m',
+        value: `${share(markings?.precisionHalfMetre)} / ${share(markings?.recallHalfMetre)}`,
+        hint: 'Share of reconstructed marking samples near a painted reference line, then share of reference samples near a reconstruction, on observed cells.'
+      },
+      {
+        label: 'Lane precision / recall within 1 m',
+        value: `${share(markings?.precisionOneMetre)} / ${share(markings?.recallOneMetre)}`,
+        hint: 'The same two directed shares with a 1 m gate.'
+      },
+      {
+        label: 'Crosswalk IoU',
+        value: share(summary?.agreement?.crosswalks.iou),
+        hint: 'Intersection over union of detected and annotated crossing cells within the observed mask.'
+      },
+      {
+        label: 'Median curb distance',
+        value: metres(curbs?.medianCurbToBoundary),
+        hint: 'Median distance from a detected curb cell centre to the dissolved drivable-area boundary.'
+      },
+      {
+        label: 'Curb recall within 0.5 m / 1 m',
+        value: `${share(curbs?.recallHalfMetre)} / ${share(curbs?.recallOneMetre)}`,
+        hint: 'Share of observed reference boundary samples within each distance of a detected curb cell.'
+      },
+      {
+        label: 'Elevation median error / bias',
+        value: `${metres(elevation?.medianAbsoluteError)} / ${metres(elevation?.bias)}`,
+        hint: `Median absolute error and mean signed error (reconstructed minus reference) at ${count(elevation?.vertices)} observed reference vertices.`
+      }
+    ]
   };
 }

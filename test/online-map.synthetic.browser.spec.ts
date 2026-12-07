@@ -2,6 +2,7 @@
 // The CPU oracle works directly from the uploaded coordinates, pose and SMRF fixture mask.
 
 import {expect, it} from 'vitest';
+import {packOnlineMapReflectance, type OnlineMapReflectance} from '../src/stages/online-map-lidar';
 import type {LidarSweep} from '../src/argoverse/log';
 import {GPUResources, StageGraph} from '../src/gpu/resources';
 import {OnlineMapStage, type OnlineMapGrid} from '../src/stages/online-map';
@@ -141,6 +142,20 @@ const reference: OnlineMapReference = {
   elevationVertices: lanePath
 };
 
+function reflectanceFixture(resources: GPUResources, capacity: number) {
+  const words = new Uint32Array(Math.ceil(capacity / 2));
+  const column = resources.column('test-online-map-reflectance', 'uint32', words.length);
+  return {
+    column,
+    write(sweep: OnlineMapReflectance) {
+      const count = Math.min(capacity, sweep.intensities.length);
+      packOnlineMapReflectance(words, sweep, count);
+      if (count) column.buffer.write(words.subarray(0, Math.ceil(count / 2)));
+      return sweep;
+    }
+  };
+}
+
 it('accumulates three rotated sweeps exactly and reconstructs the road, curb and paint', async () => {
   const device = await createTestDevice();
   const resources = new GPUResources(device);
@@ -150,12 +165,13 @@ it('accumulates three rotated sweeps exactly and reconstructs the road, curb and
       const points = resources.column('test-online-map-points', 'float32x3', CELLS + 8);
       const pointCount = resources.column('test-online-map-point-count', 'uint32', 1);
       const groundMask = resources.column('test-online-map-smrf', 'uint32', CELLS + 8);
-      const stage = new OnlineMapStage(device, {points, pointCount, groundMask}, GRID, {maximumRange: RANGE, reference});
+      const reflectance = reflectanceFixture(resources, points.length);
+      const stage = new OnlineMapStage(device, {points, pointCount, groundMask, lidarReflectance: reflectance.column}, GRID, {maximumRange: RANGE, reference});
       function writeFrame({sweep, ground, egoToLocal}: SweepFixture) {
         points.buffer.write(sweep.positions);
         pointCount.buffer.write(Uint32Array.of(sweep.pointCount));
         groundMask.buffer.write(ground);
-        stage.run(sweep, egoToLocal);
+        stage.run(reflectance.write(sweep), egoToLocal);
       }
 
       try {
@@ -239,13 +255,14 @@ it('bins literal points under a rolled pose with mixed-sign heights and two low-
       ));
       const pointCount = resources.column('literal-point-count', 'uint32', 1, Uint32Array.of(5));
       const groundMask = resources.column('literal-ground', 'uint32', 5, new Uint32Array(5).fill(1));
-      const stage = new OnlineMapStage(device, {points, pointCount, groundMask}, {
+      const reflectance = reflectanceFixture(resources, points.length);
+      const stage = new OnlineMapStage(device, {points, pointCount, groundMask, lidarReflectance: reflectance.column}, {
         origin: [-1, -1], cellSize: 0.5, width: 4, height: 3
       });
       try {
         // Roll by +90° about ego x, then translate. Four points land at (0.375, 0.1875),
         // index 10. Heights are -375, -125, +250 and +313 mm. The other point is index 7, 500 mm.
-        stage.run({intensities: Uint8Array.of(80, 0, 90, 15, 4)},
+        stage.run(reflectance.write({intensities: Uint8Array.of(80, 0, 90, 15, 4)}),
           Float32Array.of(1, 0, 0, 0.25, 0, 0, -1, 0.25, 0, 1, 0, -0.125));
         const actual = await stage.readAccumulation();
         expect(Array.from(actual.groundCount)).toEqual([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 4, 0]);
@@ -272,7 +289,8 @@ it('checks zebra geometry, a sampling hole and a rounded oblique curb', async ()
       const points = resources.column('zebra-points', 'float32x3', count);
       const pointCount = resources.column('zebra-point-count', 'uint32', 1, Uint32Array.of(count));
       const groundMask = resources.column('zebra-ground', 'uint32', count);
-      const stage = new OnlineMapStage(device, {points, pointCount, groundMask}, grid);
+      const reflectance = reflectanceFixture(resources, points.length);
+      const stage = new OnlineMapStage(device, {points, pointCount, groundMask, lidarReflectance: reflectance.column}, grid);
       function draw(mode: 'negative' | 'zebra' | 'wideZebra' | 'curb') {
         const zebra = mode === 'zebra' || mode === 'wideZebra';
         const wide = mode === 'wideZebra';
@@ -299,7 +317,7 @@ it('checks zebra geometry, a sampling hole and a rounded oblique curb', async ()
         }
         points.buffer.write(positions);
         groundMask.buffer.write(flags);
-        for (let i = 0; i < 3; i++) stage.run({intensities: intensity}, pose(0, 0, 0, 0));
+        for (let i = 0; i < 3; i++) stage.run(reflectance.write({intensities: intensity}), pose(0, 0, 0, 0));
         return [
           [-1.9, -pitch - halfWidth], [1.9, -pitch - halfWidth],
           [1.9, pitch + halfWidth], [-1.9, pitch + halfWidth]
@@ -369,11 +387,12 @@ it('finds paint through alternating laser gains and clears the beam calibration 
       const points = resources.column('beam-points', 'float32x3', count, positions);
       const pointCount = resources.column('beam-point-count', 'uint32', 1, Uint32Array.of(count));
       const groundMask = resources.column('beam-ground', 'uint32', count, new Uint32Array(count).fill(1));
-      const stage = new OnlineMapStage(device, {points, pointCount, groundMask}, grid);
+      const reflectance = reflectanceFixture(resources, points.length);
+      const stage = new OnlineMapStage(device, {points, pointCount, groundMask, lidarReflectance: reflectance.column}, grid);
       function replay(gains: readonly [number, number], withMetadata: boolean) {
         const intensities = Uint8Array.from(laserNumbers, (laser, cell) => gains[laser === 7 ? 0 : 1] + 48 * truth[cell]);
         for (let i = 0; i < 3; i++) {
-          stage.run({intensities, laserNumbers: withMetadata ? laserNumbers : undefined}, pose(0, 0, 0, 0));
+          stage.run(reflectance.write({intensities, laserNumbers: withMetadata ? laserNumbers : undefined}), pose(0, 0, 0, 0));
         }
       }
       try {
@@ -491,21 +510,22 @@ it('switches a weak beam from fallback to its own median on the second sweep', a
       const points = resources.column('threshold-beam-points', 'float32x3', size, positions);
       const pointCount = resources.column('threshold-beam-count', 'uint32', 1, Uint32Array.of(size));
       const groundMask = resources.column('threshold-beam-ground', 'uint32', size, new Uint32Array(size).fill(1));
-      const stage = new OnlineMapStage(device, {points, pointCount, groundMask}, grid);
+      const reflectance = reflectanceFixture(resources, points.length);
+      const stage = new OnlineMapStage(device, {points, pointCount, groundMask, lidarReflectance: reflectance.column}, grid);
       try {
-        const reflectance = {intensities, laserNumbers};
+        const sweep = reflectance.write({intensities, laserNumbers});
         const sensor = pose(0, 0, 0, 0);
         const cell = mapCell(grid, 0.1, 0.1);
         // Each sweep supplies 16 samples from laser 7 and 40 from laser 42. The probe
         // is below the pooled median (90) but bright relative to laser 7's median (10).
-        stage.run(reflectance, sensor);
+        stage.run(sweep, sensor);
         expect((await stage.readAccumulation()).brightVotes[cell]).toBe(0);
-        stage.run(reflectance, sensor);
+        stage.run(sweep, sensor);
         const after = await stage.readAccumulation();
         expect(after.brightVotes[cell]).toBe(1);
         expect(after.contrastSum[cell]).toBe((58 - 90) + (58 - 10));
         stage.reset();
-        stage.run(reflectance, sensor);
+        stage.run(sweep, sensor);
         expect((await stage.readAccumulation()).brightVotes[cell]).toBe(0);
       } finally {
         stage.destroy();

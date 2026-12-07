@@ -329,7 +329,7 @@ describe('scene flow GPU stages', () => {
     await testLidar(device);
   });
 
-  it('rejects noisy static motion and accepts 0.1 m per sweep with a 1 m loss radius', async () => {
+  it.each([1, 0.5])('rejects noisy static motion and accepts 0.1 m per sweep with a %s m loss radius', async maximumDistance => {
     const resources = new GPUResources(device);
     const egoMotion = new SceneFlowEgoMotion(device);
     let stage: LidarSceneFlowStage | undefined;
@@ -358,7 +358,7 @@ describe('scene flow GPU stages', () => {
         }
         const points = column('significance-points', 'float32x3', rows, Float32Array.from(previous.flat(2)));
         const ground = column('significance-ground', 'uint32', rows, previousGround);
-        const fine = {...LIDAR_SCENE_FLOW_DEFAULTS.fine, maximumDistance: 1};
+        const fine = {...LIDAR_SCENE_FLOW_DEFAULTS.fine, maximumDistance};
         stage = new LidarSceneFlowStage(device, {
           points,
           groundMask: ground,
@@ -496,10 +496,9 @@ describe('scene flow GPU stages', () => {
           detectionCapacity: 1
         });
 
-        // Three identical vectors give zero scatter. The float32 product 50 × 0.3 rounds
-        // above 15. Dividing 3 by it lands just below the float32 floor, so LiDAR wins.
+        // The packed coverage of 3 of 50 falls below the floor, independent of GPU division.
         const statistics = cameraClusterStatistics([motion, motion, motion], pointCount);
-        expect(statistics.weight).toBe(0.19999998807907104);
+        expect(statistics.weight).toBe(0);
         expect(fuseSceneFlow(still, 0, motion, statistics)).toEqual(still);
         stage.run();
         expectVector(await readFloats(stage.columns.flow.buffer), new Float32Array(3 * pointCount), 0);
@@ -519,19 +518,29 @@ describe('scene flow GPU stages', () => {
     }
   });
 
-  it('preserves reference displacement just above the speed boundary at 40 m', async () => {
+  it.each([
+    {label: 'packed axial cutoff', end: 10, start: 9.95, lateral: 0, nanoseconds: 100_000_000n,
+      expected: [0.05, 0, 0], classCode: SCENE_FLOW_CLASS_CODE.foregroundStatic},
+    {label: 'squared length above the cutoff', end: 10, start: 9.9375, lateral: -0.00002, nanoseconds: 125_000_000n,
+      expected: [0.0625, 0.00002, 0], classCode: SCENE_FLOW_CLASS_CODE.foregroundDynamic},
+    {label: 'displacement just above the cutoff at 40 m', end: 40, start: 39.949999, lateral: 0,
+      nanoseconds: 100_000_000n, expected: [0.050001, 0, 0], classCode: SCENE_FLOW_CLASS_CODE.foregroundDynamic}
+  ])('agrees with perfect prediction for $label', async ({end, start, lateral, nanoseconds, expected, classCode}) => {
     const resources = new GPUResources(device);
     let reference: SceneFlowReferenceStage | undefined;
+    let evaluation: SceneFlowEvaluationStage | undefined;
     try {
       expect(await collectGPUErrors(device, async () => {
         const column = resources.column.bind(resources);
-        const point: SceneFlowVector = [40, 0, 0];
-        const box = (x: number) => ({trackId: 'near-cutoff', boxToEgo: pose(x), size: [1, 1, 1] as const});
+        const point: SceneFlowVector = [end, 0, 0];
+        const box = (x: number, y: number) => ({
+          trackId: 'near-cutoff', boxToEgo: pose(x, y), size: [1, 1, 1] as const
+        });
         const previous = {
-          timestampNanoseconds: 0n, egoToLocal: identityPose(), annotations: [box(39.949999)]
+          timestampNanoseconds: 0n, egoToLocal: identityPose(), annotations: [box(start, lateral)]
         };
         const current = {
-          timestampNanoseconds: 100_000_000n, egoToLocal: identityPose(), annotations: [box(40)]
+          timestampNanoseconds: nanoseconds, egoToLocal: identityPose(), annotations: [box(end, 0)]
         };
         reference = new SceneFlowReferenceStage(device, {
           points: column('cutoff-points', 'float32x3', 1, Float32Array.from(point)),
@@ -540,12 +549,30 @@ describe('scene flow GPU stages', () => {
         });
         reference.setFrames(previous, current);
         reference.run();
-        const oracle = sceneFlowReferenceAt(point, false, referenceBoxes(previous, current), 0.1);
-        expect(oracle.classCode).toBe(SCENE_FLOW_CLASS_CODE.foregroundDynamic);
-        expect((await readWords(reference.columns.classCodes.buffer))[0]).toBe(oracle.classCode);
-        expectVector(await readFloats(reference.columns.flow.buffer), oracle.flow, 1e-8);
+        const seconds = Number(nanoseconds) / 1e9;
+        const oracle = sceneFlowReferenceAt(point, false, referenceBoxes(previous, current), seconds);
+        expect(oracle.classCode).toBe(classCode);
+        expect(oracle.flow).toEqual([...Float32Array.from(expected)]);
+        expect((await readWords(reference.columns.classCodes.buffer))[0]).toBe(classCode);
+        expect(await readFloats(reference.columns.flow.buffer)).toEqual(Float32Array.from(expected));
+
+        evaluation = new SceneFlowEvaluationStage(device, {
+          reference: reference.columns,
+          prediction: {
+            flow: reference.columns.flow,
+            validity: column('perfect-flow-validity', 'uint32', 1, Uint32Array.of(1)),
+            depthPoses: 'none', compensationPoses: 'recorded'
+          }
+        });
+        evaluation.run();
+        const cpu = scoreSceneFlow([classCode], oracle.flow, oracle.flow, [1], seconds);
+        const summary = await evaluation.readSummary();
+        expect(summary.totals).toEqual(cpu);
+        expect(summary.epe3Way).toBe(0);
+        expect(summary.totals[SCENE_FLOW_CLASSES[classCode - 1]].correct).toBe(1);
       })).toEqual([]);
     } finally {
+      evaluation?.destroy();
       reference?.destroy();
       resources.destroy();
     }

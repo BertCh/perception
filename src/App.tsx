@@ -10,6 +10,7 @@ import {
   type OverlayKind
 } from './demo';
 import {RING_CAMERA_NAMES} from './argoverse/log';
+import {isUrlLayer, readFeatureOptions, readUrlLayers, writeFeatureOptions, writeUrlLayer, type FeatureOptions} from './feature-options';
 
 /** Left-to-right order of the camera strip, as a panorama around the car. */
 const STRIP_ORDER = [
@@ -48,7 +49,7 @@ const POINT_LABELS: Record<DepthSource, string> = {
 
 const OVERLAY_LABELS: Record<OverlayKind, string> = {none: 'Off', depth: 'Depth', flow: 'Flow'};
 
-const DEFAULT_OPTIONS: DemoOptions = {
+const DEFAULT_OPTIONS: Omit<DemoOptions, 'features'> = {
   source: 'lidar',
   labelColors: false,
   overlay: 'depth',
@@ -61,7 +62,11 @@ const DEFAULT_OPTIONS: DemoOptions = {
     reference: false,
     detections: true,
     route: true,
-    trajectory: true
+    trajectory: true,
+    flowField: false,
+    occupancyForecast: false,
+    onlineMapLines: false,
+    onlineMapElevation: false
   },
   follow: true
 };
@@ -75,28 +80,69 @@ const LAYER_LABELS: [keyof DemoOptions['layers'], string][] = [
   ['drivable', 'Drivable area'],
   ['reference', 'Whole-log LiDAR map'],
   ['route', 'Route and driven path'],
-  ['trajectory', 'Odometry and recorded trail']
+  ['trajectory', 'Odometry and recorded trail'],
+  ['flowField', 'Occupancy velocity'],
+  ['occupancyForecast', 'Occupancy forecast'],
+  ['onlineMapLines', 'Online map markings and curbs'],
+  ['onlineMapElevation', 'Online map elevation']
 ];
+
+const SCHEDULE_CHOICES = [['fixed', 'Fixed groups'], ['adaptive', 'Adaptive']] as const;
+const BUDGET_CHOICES = [[1, '1'], [2, '2'], [3, '3']] as const;
+const POSE_CHOICES = [['off', 'Off'], ['recorded', 'Recorded poses'], ['odometry', 'Odometry poses']] as const;
+const FLOW_VIEW_CHOICES = [['fused', 'Fused'], ['lidar', 'LiDAR'], ['camera', 'Cameras']] as const;
+
+function FeatureControl<Value extends string | number>({label, value, choices, onChange}: {
+  label: string;
+  value: Value;
+  choices: readonly (readonly [Value, string])[];
+  onChange: (value: Value) => void;
+}) {
+  return (
+    <>
+      <h2>{label}</h2>
+      <div className="segmented feature-control" role="radiogroup" aria-label={label}>
+        {choices.map(([choice, name]) => (
+          <label key={choice}>
+            <input
+              type="radio"
+              name={label}
+              checked={value === choice}
+              onChange={() => onChange(choice)}
+            />
+            <span>{name}</span>
+          </label>
+        ))}
+      </div>
+    </>
+  );
+}
 
 export default function App() {
   const sceneCanvas = useRef<HTMLCanvasElement>(null);
   const cameraCanvases = useRef<(HTMLCanvasElement | null)[]>([]);
   const demo = useRef<Demo | null>(null);
   const [state, setState] = useState<DemoState>(INITIAL_STATE);
-  const [options, setOptions] = useState<DemoOptions>(DEFAULT_OPTIONS);
-  const latestOptions = useRef(DEFAULT_OPTIONS);
+  const [options, setOptions] = useState<DemoOptions>(() => {
+    const params = new URLSearchParams(location.search);
+    return {...DEFAULT_OPTIONS, features: readFeatureOptions(params), layers: {...DEFAULT_OPTIONS.layers, ...readUrlLayers(params)}};
+  });
+  const latestOptions = useRef(options);
 
   useEffect(() => {
     const scene = sceneCanvas.current;
     const cameras = cameraCanvases.current.filter(canvas => canvas !== null);
     if (!scene || cameras.length !== RING_CAMERA_NAMES.length) return;
     let disposed = false;
-    Demo.create(scene, cameras, DEFAULT_OPTIONS, next => {
+    Demo.create(scene, cameras, latestOptions.current, next => {
       if (!disposed) setState(next);
     }).then(
       created => {
         if (disposed) created.destroy();
-        else demo.current = created;
+        else {
+          demo.current = created;
+          created.setOptions(latestOptions.current);
+        }
       },
       (error: unknown) => {
         console.error(error);
@@ -125,6 +171,24 @@ export default function App() {
     demo.current?.setOptions(next);
   }
 
+  function updateFeature<Key extends keyof FeatureOptions>(key: Key, value: FeatureOptions[Key]) {
+    const features = {...latestOptions.current.features, [key]: value};
+    const url = new URL(location.href);
+    writeFeatureOptions(url.searchParams, features, key === 'k' ? 'schedule' : key === 'sceneFlowView' ? 'sceneFlow' : key);
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+    update(current => ({...current, features}));
+  }
+
+  function updateLayer(key: keyof DemoOptions['layers'], checked: boolean) {
+    if (isUrlLayer(key)) {
+      const url = new URL(location.href);
+      writeUrlLayer(url.searchParams, key, checked);
+      if (url.href !== location.href) history.replaceState(history.state, '', url);
+    }
+    update(current => ({...current, layers: {...current.layers, [key]: checked}}));
+  }
+
+  const {features} = options;
   const ready = state.phase === 'running';
   return (
     <div className="app">
@@ -159,7 +223,7 @@ export default function App() {
       <main className="stage">
         <canvas ref={sceneCanvas} className="scene" />
 
-        <aside className="panel" aria-label="Display">
+        <aside className="panel display" aria-label="Display">
           <h2>Scene built from</h2>
           <div className="segmented sources" role="radiogroup" aria-label="Scene built from">
             {DEPTH_SOURCES.map(source => (
@@ -198,18 +262,40 @@ export default function App() {
             ))}
           </div>
 
+          {state.learnedAvailable && (
+            <FeatureControl label="Learned scheduling" value={features.schedule} choices={SCHEDULE_CHOICES}
+              onChange={value => updateFeature('schedule', value)} />
+          )}
+          {state.learnedAvailable && features.schedule === 'adaptive' && (
+            <FeatureControl label="Cameras per frame" value={features.k} choices={BUDGET_CHOICES}
+              onChange={value => updateFeature('k', value)} />
+          )}
+          <FeatureControl label="Persistent occupancy" value={features.occupancy} choices={POSE_CHOICES}
+            onChange={value => updateFeature('occupancy', value)} />
+          <FeatureControl label="Scene flow" value={features.sceneFlow} choices={POSE_CHOICES}
+            onChange={value => updateFeature('sceneFlow', value)} />
+          {features.sceneFlow !== 'off' && (
+            <FeatureControl label="Scene flow view" value={features.sceneFlowView} choices={FLOW_VIEW_CHOICES}
+              onChange={value => updateFeature('sceneFlowView', value)} />
+          )}
+
+          <FeatureControl label="Online HD map" value={features.onlineMap} choices={POSE_CHOICES}
+            onChange={value => updateFeature('onlineMap', value)} />
+
           <h2>Scene</h2>
-          {LAYER_LABELS.map(([key, label]) => (
-            <label key={key} className="toggle">
+          {LAYER_LABELS.filter(([key]) =>
+            (features.occupancy !== 'off' || (key !== 'flowField' && key !== 'occupancyForecast')) &&
+            (features.onlineMap !== 'off' || (key !== 'onlineMapLines' && key !== 'onlineMapElevation'))
+          ).map(([key, label]) => (
+            <label
+              key={key}
+              className="toggle"
+              title={key === 'occupancyForecast' ? '1 s forecast in yellow · 2 s forecast in pink' : undefined}
+            >
               <input
                 type="checkbox"
                 checked={options.layers[key]}
-                onChange={event =>
-                  update(current => ({
-                    ...current,
-                    layers: {...current.layers, [key]: event.target.checked}
-                  }))
-                }
+                onChange={event => updateLayer(key, event.target.checked)}
               />
               {label}
             </label>
@@ -221,7 +307,7 @@ export default function App() {
             <input
               type="checkbox"
               checked={options.labelColors}
-              disabled={options.source !== 'lidar'}
+              disabled={state.pointSource !== 'lidar'}
               onChange={event => update(current => ({...current, labelColors: event.target.checked}))}
             />
             Colour LiDAR by ground and object
@@ -247,7 +333,7 @@ export default function App() {
               </div>
             ))}
             <div>
-              <dt>{POINT_LABELS[state.source]}</dt>
+              <dt>{POINT_LABELS[state.pointSource]}</dt>
               <dd>{ready ? state.pointCount.toLocaleString() : '–'}</dd>
             </div>
             <div>

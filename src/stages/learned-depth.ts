@@ -40,6 +40,8 @@ export async function loadMoGeWeights(base = MOGE_WEIGHTS_URL): Promise<MoGeWeig
 }
 
 export type LearnedDepthInputs = {
+  /** Caller-owned output lets downstream graphs survive a scheduling-mode change. */
+  output?: DepthRaster;
   rig: readonly Pick<RigCamera, 'index' | 'name' | 'width' | 'height' | 'intrinsics'>[];
   /** Packed rgba8 working images, camera-major. */
   rgb: Column<'uint32'>;
@@ -104,13 +106,16 @@ export class LearnedDepthStage {
       const cameraCount = inputs.rig.length;
       this.cameraCount = cameraCount;
       const allPixels = cameraCount * WORK_PIXELS;
+      if (inputs.output && [inputs.output.depth, inputs.output.validity].some(column => column.length !== allPixels)) {
+        throw new Error('The shared depth output must match the camera-major working raster');
+      }
       const shardColumns = weights.shards.map((shard, index) =>
         column(`${id}-moge-shard-${index}`, 'float32', shard.length, shard)
       );
       const planar = column(`${id}-planar-rgb`, 'float32', 3 * allPixels);
-      this.depth = column(`${id}-learned-depth`, 'float32', allPixels);
+      this.depth = inputs.output?.depth ?? column(`${id}-learned-depth`, 'float32', allPixels);
       this.modelDepth = column(`${id}-learned-model-depth`, 'float32', allPixels);
-      this.validity = column(`${id}-learned-validity`, 'uint32', allPixels);
+      this.validity = inputs.output?.validity ?? column(`${id}-learned-validity`, 'uint32', allPixels);
       const estimateValidity = column(`${id}-learned-estimate-validity`, 'uint32', allPixels);
       const estimateDepth = column(`${id}-learned-estimate-depth`, 'float32', allPixels);
       this.carry = new DepthCarry(this.resources, `${id}-learned`, inputs.rig, inputs.placement);

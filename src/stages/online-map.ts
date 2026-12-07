@@ -14,7 +14,7 @@ import {GPUTerrainDerivatives, getGPUTerrainDerivativesParameterValues} from '@l
 import {GPUPerceptionMetrics, GPURasterRankFilter, GPURasterSkeleton} from '@luma-contributors/analysis/raster-analysis';
 import {GPUResources, StageGraph, addKernel, rasterBand, readColumn, type Column} from '../gpu/resources';
 import {ONLINE_MAP_RANGE, type OnlineMapGrid, type MapXY} from './online-map-grid';
-import {packOnlineMapReflectance, type OnlineMapReflectance} from './online-map-lidar';
+import type {OnlineMapReflectance} from './online-map-lidar';
 import {
   TERRAIN_STRIDE, EVIDENCE_STRIDE, ONLINE_MAP_MINIMUM_RETURNS,
   addOnlineMapAccumulation, addOnlineMapCrossingMeans, addOnlineMapCurbEvidence, addOnlineMapMarkings, addOnlineMapMeans,
@@ -122,10 +122,8 @@ export class OnlineMapStage {
   private readonly clear: CompiledGPUCommandGraph<undefined>;
   private readonly terrain: Column<'uint32'>;
   private readonly lidarEvidence: Column<'uint32'>;
-  private readonly reflectance: Column<'uint32'>;
   private readonly pose: Column<'float32'>;
   private readonly pointCapacity: number;
-  private readonly reflectanceWords: Uint32Array;
   private readonly poseData = new Float32Array(POSE_WORDS + 2);
   private readonly markingSkeleton: Column<'uint32'>;
   private readonly paintCentroid: Column<'float32x2'>;
@@ -157,8 +155,8 @@ export class OnlineMapStage {
       throw new Error('Invalid online map grid, range or ground support threshold');
     }
     if (inputs.points.length < 1 || inputs.points.length > 2 ** 24 || inputs.pointCount.length < 1 ||
-        inputs.groundMask.length < inputs.points.length) {
-      throw new Error('Online map needs one ground flag per point slot and a point count column');
+        inputs.groundMask.length < inputs.points.length || inputs.lidarReflectance.length < Math.ceil(inputs.points.length / 2)) {
+      throw new Error('Online map needs aligned ground and reflectance inputs and a point count column');
     }
     this.grid = {...grid, origin: [grid.origin[0], grid.origin[1]]};
     this.reference = options.reference;
@@ -168,8 +166,6 @@ export class OnlineMapStage {
       const column = this.resources.column.bind(this.resources);
       this.terrain = column('online-map-terrain-accumulation', 'uint32', cells * TERRAIN_STRIDE);
       this.lidarEvidence = column('online-map-lidar-intensity-accumulation', 'uint32', cells * EVIDENCE_STRIDE);
-      this.reflectanceWords = new Uint32Array(Math.ceil(inputs.points.length / 2));
-      this.reflectance = column('online-map-sweep-reflectance', 'uint32', this.reflectanceWords.length);
       this.pose = column('online-map-sweep-ego-to-local', 'float32', this.poseData.length);
       this.columns = {
         observed: column('online-map-observed', 'uint32', cells),
@@ -194,7 +190,7 @@ export class OnlineMapStage {
 
       const accumulation = new StageGraph(device, {id: 'online-map-accumulation'});
       const {histogram, background} = allocateIntensityBackground(this.resources, range);
-      addOnlineMapAccumulation(accumulation, this.grid, range, inputs, this.pose, this.reflectance,
+      addOnlineMapAccumulation(accumulation, this.grid, range, inputs, this.pose,
         this.terrain, this.lidarEvidence, histogram, background);
       this.accumulation = this.resources.compile(accumulation);
 
@@ -311,15 +307,13 @@ export class OnlineMapStage {
   /** Live until the next extraction or reset. Null before the first completed extraction. */
   get polylines() { return this.extracted?.vector.columns ?? null; }
 
-  /** Accumulate the current point and SMRF columns. The caller supplies a row-major 3 × 4 pose. */
+  /** Accumulate the current point, reflectance and SMRF columns. The caller supplies a row-major 3 × 4 pose. */
   run(sweep: OnlineMapReflectance, egoToLocal: ArrayLike<number>): void {
     this.checkLive();
     if (egoToLocal.length !== POSE_WORDS) throw new Error('Online map expects a row-major 3 × 4 pose');
     this.poseData.set(egoToLocal);
     if (!this.poseData.subarray(0, POSE_WORDS).every(Number.isFinite)) throw new Error('Non-finite online map pose');
     const count = Math.min(sweep.intensities.length, this.pointCapacity);
-    packOnlineMapReflectance(this.reflectanceWords, sweep, count);
-    if (count) this.reflectance.buffer.write(this.reflectanceWords.subarray(0, Math.ceil(count / 2)));
     this.poseData[POSE_WORDS] = count;
     this.poseData[POSE_WORDS + 1] = Number(sweep.laserNumbers !== undefined);
     this.pose.buffer.write(this.poseData);

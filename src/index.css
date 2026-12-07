@@ -138,6 +138,11 @@ body {
   backdrop-filter: blur(8px);
 }
 
+.panel.display {
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+}
+
 .panel.comparisons {
   left: auto;
   right: 12px;
@@ -246,6 +251,42 @@ body {
 .segmented button.selected {
   background: var(--surface-raised);
   color: var(--text);
+}
+
+.feature-control label {
+  position: relative;
+  flex: 1;
+  text-align: center;
+}
+
+.feature-control label + label {
+  border-left: 1px solid var(--line);
+}
+
+.feature-control input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.feature-control span {
+  display: block;
+  padding: 5px 8px;
+  color: var(--text-muted);
+}
+
+.feature-control input:checked + span {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.feature-control input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 /* Five sources do not fit one row of the panel: a three-column grid, ruled by its gaps. */

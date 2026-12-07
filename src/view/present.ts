@@ -84,7 +84,10 @@ const CAMERA_FRAGMENT = /* wgsl */ `
 }
 `;
 
-const MAP_FRAGMENT = /* wgsl */ `
+type MapImageColumns = Pick<MapColumns, 'logOdds' | 'validity'>;
+
+function mapFragment(persistent: boolean): string {
+  return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> logOdds: array<i32>;
 @group(0) @binding(1) var<storage, read> validity: array<u32>;
 
@@ -95,16 +98,25 @@ const MAP_FRAGMENT = /* wgsl */ `
   if (validity[index] == 0u) {
     return vec4f(0.0);
   }
-  // Evidence is stored in units of 1/1024 and clamped at four either way.
-  let evidence = clamp(f32(logOdds[index]) / 4096.0, -1.0, 1.0);
+  // Evidence is stored in units of 1/1024. Use the display range of each map.
+  let evidence = clamp(f32(logOdds[index]) / ${persistent ? '6144.0' : '4096.0'}, -1.0, 1.0);
+  ${persistent ? /* wgsl */ `
+  let strength = abs(evidence);
+  let color = select(vec3f(0.16, 0.50, 0.62), vec3f(1.0, 0.70, 0.26), evidence > 0.0);
+  let alpha = select(0.50, 1.0, evidence > 0.0) * strength;
+  let intensity = 0.45 + 0.55 * strength;
+  return vec4f(color * intensity * alpha, alpha);
+  ` : /* wgsl */ `
   if (evidence > 0.0) {
     let alpha = 0.55 + 0.45 * evidence;
     return vec4f(mix(vec3f(0.93, 0.62, 0.22), vec3f(1.0, 0.93, 0.74), evidence) * alpha, alpha);
   }
   let alpha = 0.16 + 0.34 * -evidence;
   return vec4f(vec3f(0.16, 0.50, 0.62) * alpha, alpha);
+  `}
 }
 `;
+}
 
 function makeRenderPipeline(device: WebGPUDevice, format: GPUTextureFormat, fragment: string) {
   const module = device.handle.createShaderModule({code: QUAD + fragment});
@@ -157,45 +169,60 @@ export class Presenter {
 
   private readonly device: WebGPUDevice;
   private readonly pipeline: PerceptionPipeline;
-  private readonly contexts: GPUCanvasContext[];
+  private readonly contexts: GPUCanvasContext[] = [];
   private readonly cameraPipeline: GPURenderPipeline;
   private readonly mapPipeline: GPURenderPipeline;
+  private persistentMapPipeline?: GPURenderPipeline;
   private readonly cameraBindings = new Map<Column, GPUBindGroup>();
-  private readonly mapBindings = new Map<MapColumns, GPUBindGroup>();
+  private readonly mapBindings = new Map<MapImageColumns, GPUBindGroup>();
+  private readonly persistentMapBindings = new Map<MapImageColumns, GPUBindGroup>();
 
-  constructor(device: WebGPUDevice, pipeline: PerceptionPipeline, cameraCanvases: HTMLCanvasElement[]) {
+  constructor(
+    device: WebGPUDevice,
+    pipeline: PerceptionPipeline,
+    cameraCanvases: HTMLCanvasElement[]
+  ) {
     this.device = device;
     this.pipeline = pipeline;
     const canvasFormat = navigator.gpu.getPreferredCanvasFormat();
-    this.contexts = cameraCanvases.map((canvas, index) => {
-      const camera = pipeline.rig[index];
-      canvas.width = camera.width * 2;
-      canvas.height = camera.height * 2;
-      const context = canvas.getContext('webgpu');
-      if (!context) throw new Error('Unable to configure a camera inset');
-      context.configure({device: device.handle, format: canvasFormat, alphaMode: 'opaque'});
-      return context;
-    });
-    const texture = device.createTexture({
-      id: 'birds-eye-map-image',
-      format: MAP_FORMAT,
-      width: MAP.width,
-      height: MAP.height,
-      usage: Texture.RENDER | Texture.SAMPLE,
-      sampler: {minFilter: 'nearest', magFilter: 'nearest'}
-    });
-    if (!(texture instanceof WebGPUTexture)) throw new Error('Unable to allocate the map image');
-    this.mapTexture = texture;
-    this.cameraPipeline = makeRenderPipeline(device, canvasFormat, CAMERA_FRAGMENT);
-    this.mapPipeline = makeRenderPipeline(device, MAP_FORMAT, MAP_FRAGMENT);
+    try {
+      for (const [index, canvas] of cameraCanvases.entries()) {
+        const camera = pipeline.rig[index];
+        canvas.width = camera.width * 2;
+        canvas.height = camera.height * 2;
+        const context = canvas.getContext('webgpu');
+        if (!context) throw new Error('Unable to configure a camera inset');
+        this.contexts.push(context);
+        context.configure({device: device.handle, format: canvasFormat, alphaMode: 'opaque'});
+      }
+      this.cameraPipeline = makeRenderPipeline(device, canvasFormat, CAMERA_FRAGMENT);
+      this.mapPipeline = makeRenderPipeline(device, MAP_FORMAT, mapFragment(false));
+      const texture = device.createTexture({
+        id: 'birds-eye-map-image',
+        format: MAP_FORMAT,
+        width: MAP.width,
+        height: MAP.height,
+        usage: Texture.RENDER | Texture.SAMPLE,
+        sampler: {minFilter: 'nearest', magFilter: 'nearest'}
+      });
+      if (!(texture instanceof WebGPUTexture)) throw new Error('Unable to allocate the map image');
+      this.mapTexture = texture;
+    } catch (error) {
+      for (const context of this.contexts) context.unconfigure();
+      throw error;
+    }
   }
 
   /** Draws the camera insets, with an optional depth overlay, and the map image. */
-  draw(overlay: CameraOverlay | null, map: MapColumns): void {
-    let mapBindings = this.mapBindings.get(map);
+  draw(overlay: CameraOverlay | null, map: MapImageColumns, persistent = false): void {
+    const mapPipeline = persistent
+      ? (this.persistentMapPipeline ??= makeRenderPipeline(this.device, MAP_FORMAT, mapFragment(true)))
+      : this.mapPipeline;
+    const cache = persistent ? this.persistentMapBindings : this.mapBindings;
+    let mapBindings = cache.get(map);
     if (!mapBindings) {
-      mapBindings = makeBindGroup(this.device, this.mapPipeline, [map.logOdds, map.validity]);
-      this.mapBindings.set(map, mapBindings);
+      mapBindings = makeBindGroup(this.device, mapPipeline, [map.logOdds, map.validity]);
+      cache.set(map, mapBindings);
     }
     // Without an overlay the shader never reads depth, but the layout still needs the bindings.
     const {columns} = this.pipeline;
@@ -211,7 +238,7 @@ export class Presenter {
     }
 
     const encoder = this.device.handle.createCommandEncoder({label: 'perception-presentation'});
-    drawQuad(encoder, this.mapTexture.handle.createView(), this.mapPipeline, mapBindings, 0);
+    drawQuad(encoder, this.mapTexture.handle.createView(), mapPipeline, mapBindings, 0);
     for (const [index, context] of this.contexts.entries()) {
       const camera = this.pipeline.rig[index];
       const selector =
@@ -230,7 +257,15 @@ export class Presenter {
     this.device.handle.queue.submit([encoder.finish()]);
   }
 
+  releaseMap(map: MapImageColumns): void {
+    this.mapBindings.delete(map);
+    this.persistentMapBindings.delete(map);
+  }
+
   destroy(): void {
+    this.mapBindings.clear();
+    this.persistentMapBindings.clear();
+    this.cameraBindings.clear();
     for (const context of this.contexts) context.unconfigure();
     this.mapTexture.destroy();
   }

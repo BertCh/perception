@@ -24,6 +24,7 @@ import {
   getGPUImagePlaneSweepDepthParameterValues
 } from '@luma-contributors/analysis/raster-analysis';
 import type {LidarSweep, Pose} from '../argoverse/log';
+import {packOnlineMapReflectance} from '../stages/online-map-lidar';
 import {addKernel, GPUResources, rasterBand, readColumn, StageGraph, type Column} from '../gpu/resources';
 import {MAP_GRID, addBirdsEyeMap, type MapColumns} from './birds-eye-map';
 import {
@@ -118,6 +119,7 @@ export class PerceptionPipeline {
   private readonly history: CameraDepthHistory;
   private readonly evaluation: CompiledGPUCommandGraph<undefined>;
   private mapReset = true;
+  private reflectanceUpload?: {resources: GPUResources; words: Uint32Array};
 
   constructor(
     device: Device,
@@ -159,6 +161,7 @@ export class PerceptionPipeline {
   }
 
   destroy(): void {
+    this.disableLidarReflectance();
     this.resources.destroy();
     for (const texture of this.textures) texture.destroy();
   }
@@ -169,12 +172,33 @@ export class PerceptionPipeline {
     this.history.reset();
   }
 
+  enableLidarReflectance(): Column<'uint32'> {
+    if (this.columns.lidarReflectance) return this.columns.lidarReflectance;
+    const resources = new GPUResources(this.device);
+    const words = new Uint32Array(Math.ceil(POINT_CAPACITY / 2));
+    const column = resources.column('lidar-reflectance', 'uint32', words.length);
+    this.reflectanceUpload = {resources, words};
+    this.columns.lidarReflectance = column;
+    return column;
+  }
+
+  disableLidarReflectance(): void {
+    this.reflectanceUpload?.resources.destroy();
+    this.reflectanceUpload = undefined;
+    this.columns.lidarReflectance = undefined;
+  }
+
   /** Copies one synchronized sensor frame into the resident input columns. */
   upload(frame: FrameInputs): void {
     const {columns, rig} = this;
     const pointCount = Math.min(frame.sweep.pointCount, POINT_CAPACITY);
     columns.points.buffer.write(frame.sweep.positions.subarray(0, pointCount * 3));
     columns.pointCount.buffer.write(Uint32Array.of(pointCount));
+    if (columns.lidarReflectance && this.reflectanceUpload && pointCount > 0) {
+      const {words} = this.reflectanceUpload;
+      packOnlineMapReflectance(words, frame.sweep, pointCount);
+      columns.lidarReflectance.buffer.write(words.subarray(0, Math.ceil(pointCount / 2)));
+    }
     columns.frameTable.buffer.write(Float32Array.from(frame.egoToLocal));
 
     const {wordCount: poseWords} = GPU_POSE_RECORD_LAYOUT;
@@ -288,6 +312,7 @@ export class PerceptionPipeline {
       sourcePixels: column('decoded-camera-pixels', 'uint32', cameraCount * DECODE_PIXELS),
       points: column('lidar-points-ego', 'float32x3', POINT_CAPACITY),
       pointCount: column('lidar-point-count', 'uint32', 1),
+      lidarReflectance: undefined as Column<'uint32'> | undefined,
       // Calibration and frame placement.
       cameraTable: column('camera-table', 'float32', cameraCount * CAMERA_TABLE_STRIDE),
       frameTable: column('ego-to-local', 'float32', poseWords),

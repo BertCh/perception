@@ -3,14 +3,22 @@
 
 import {Deck, OrbitView, type Layer, type OrbitViewState} from '@deck.gl/core';
 import {BitmapLayer, LineLayer, PathLayer, PointCloudLayer} from '@deck.gl/layers';
-import type {Device, Texture} from '@luma.gl/core';
+import {Buffer, type Device, type Texture} from '@luma.gl/core';
+import type {CompiledGPUCommandGraph} from '@luma.gl/graph/gpu-core';
 import {transformPosePoint} from '@luma-contributors/analysis/analysis-core';
 import type {ObjectAnnotation, Pose} from '../argoverse/log';
 import type {DetectedBox} from '../stages/objects';
 import type {MapLine} from '../argoverse/hd-map';
 import type {ReferenceCloud} from '../argoverse/reference-tiles';
-import type {Column} from '../gpu/resources';
-import {MAP, POINT_CAPACITY, type PerceptionPipeline} from '../perception/pipeline';
+import {addKernel, GPUResources, StageGraph, type Column} from '../gpu/resources';
+import {mapCell, type OnlineMapGrid} from '../stages/online-map-grid';
+import type {OnlineMapSnapshot} from '../stages/online-map';
+import {ONLINE_MAP_LINE_KIND} from '../stages/online-map-vectorise';
+import type {DynamicOccupancySnapshot} from '../stages/dynamic-occupancy';
+import type {SceneFlowEstimate} from '../stages/scene-flow-camera';
+import {SCENE_FLOW_FINITE_WGSL} from '../stages/scene-flow-ego-motion';
+import {SCENE_FLOW_DYNAMIC_SPEED, SCENE_FLOW_PACKED_SPEED_WGSL} from '../stages/scene-flow-metrics';
+import {MAP, MAP_CELLS, POINT_CAPACITY, type PerceptionPipeline} from '../perception/pipeline';
 
 type Position = [number, number, number];
 type Color = [number, number, number, number];
@@ -103,6 +111,10 @@ export type SceneLayers = {
   route: boolean;
   /** Where LiDAR odometry and the log's poses say the car has been. */
   trajectory: boolean;
+  flowField: boolean;
+  occupancyForecast: boolean;
+  onlineMapLines: boolean;
+  onlineMapElevation: boolean;
 };
 
 /** Ego-frame ground polylines: the toolkit's route and the trajectory the log recorded. */
@@ -126,10 +138,77 @@ export type SceneFrame = {
   detections: readonly DetectedBox[];
   paths: ScenePaths | null;
   layers: SceneLayers;
+  dynamicOccupancy?: DynamicOccupancySnapshot;
+  occupancyHorizons?: readonly number[];
 };
 
+export class SceneFlowColours {
+  readonly colors: Column<'uint32'>;
+  private readonly resources: GPUResources;
+  private readonly graph: CompiledGPUCommandGraph<undefined>;
+
+  constructor(device: Device, estimate: SceneFlowEstimate, pointCount: Column<'uint32'>, seconds: Column<'float32'>) {
+    this.resources = new GPUResources(device);
+    try {
+      this.colors = this.resources.column('scene-flow-colours', 'uint32', estimate.flow.length, undefined, Buffer.VERTEX);
+      const graph = new StageGraph(device, {id: 'scene-flow-colours'});
+      addKernel(graph, {
+        id: 'colour-scene-flow-speed',
+        invocationCount: estimate.flow.length,
+        bindings: [
+          ['flow', estimate.flow], ['validity', estimate.validity], ['pointCount', pointCount],
+          ['seconds', seconds], ['colors', this.colors, 'write']
+        ],
+        declarations: SCENE_FLOW_FINITE_WGSL + SCENE_FLOW_PACKED_SPEED_WGSL,
+        body: /* wgsl */ `
+colors[index] = 0u;
+if (index >= pointCount[0]) { return; }
+var rgb = vec3f(0.26, 0.27, 0.30);
+let row = 3u * index;
+let flowVector = vec3f(flow[row], flow[row+1u], flow[row+2u]);
+if (validity[index] != 0u && seconds[0] > 0.0 && finiteVector(flowVector)) {
+  rgb = vec3f(0.36, 0.49, 0.63);
+  if (isDynamicPackedSceneFlow(flowVector, seconds[0])) {
+    let speed = length(flowVector) / seconds[0];
+    let amount = clamp((speed - ${SCENE_FLOW_DYNAMIC_SPEED}) / (8.0 - ${SCENE_FLOW_DYNAMIC_SPEED}), 0.0, 1.0);
+    rgb = mix(vec3f(0.20, 0.83, 0.89), vec3f(1.0, 0.43, 0.10), amount);
+  }
+}
+colors[index] = pack4x8unorm(vec4f(rgb, 1.0));
+`
+      });
+      this.graph = this.resources.compile(graph);
+    } catch (error) {
+      this.resources.destroy();
+      throw error;
+    }
+  }
+
+  run(): void {
+    this.resources.submit(this.graph, 'scene-flow-colours');
+  }
+
+  destroy(): void {
+    this.resources.destroy();
+  }
+}
+
+class SceneDeck extends Deck<OrbitView> {
+  drawsHeld = false;
+
+  override redraw(reason?: string): void {
+    if (!this.drawsHeld) super.redraw(reason);
+  }
+
+  /** Reconcile and finalize retired layers before their caller-owned buffers are released. */
+  reconcileLayers(): void {
+    this.layerManager?.updateLayers();
+  }
+}
+
 export class SceneView {
-  private readonly deck: Deck<OrbitView>;
+  readonly ready: Promise<void>;
+  private readonly deck: SceneDeck;
   private readonly mapImage: Texture;
   private viewState: OrbitViewState;
   private follow = true;
@@ -137,6 +216,9 @@ export class SceneView {
   private drivableOutlines: readonly MapLine[] = [];
   private referenceCloud: ReferenceCloud | null = null;
   private cloud: SceneCloud;
+  private sceneFlowCloud: SceneCloud | null = null;
+  private lastFrame: SceneFrame | null = null;
+  private onlineMap: {grid: OnlineMapGrid; snapshot: OnlineMapSnapshot; paths: MapLine[]; raster?: ElevationRaster | null} | null = null;
 
   constructor(device: Device, canvas: HTMLCanvasElement, pipeline: PerceptionPipeline, mapImage: Texture) {
     this.cloud = {
@@ -153,8 +235,19 @@ export class SceneView {
       rotationX: 38,
       rotationOrbit: -120
     };
-    this.deck = new Deck<OrbitView>({
+    let onLoad!: () => void;
+    let rejectStartup!: (error: Error) => void;
+    this.ready = new Promise<void>((resolve, reject) => {
+      onLoad = resolve;
+      rejectStartup = reject;
+    });
+    this.deck = new SceneDeck({
       device,
+      onLoad,
+      onError: error => {
+        rejectStartup(error);
+        Deck.defaultProps.onError?.(error);
+      },
       canvas,
       width: '100%',
       height: '100%',
@@ -187,11 +280,52 @@ export class SceneView {
     this.cloud = cloud;
   }
 
+  setSceneFlowCloud(cloud: SceneCloud | null): void {
+    this.sceneFlowCloud = cloud;
+  }
+
+  /** Unbind and finalize the point layer before the colour stage can release its buffer. */
+  clearSceneFlowCloud(): void {
+    const hadCloud = this.sceneFlowCloud !== null;
+    this.sceneFlowCloud = null;
+    if (hadCloud && this.lastFrame) this.show(this.lastFrame, true);
+    else this.deck.reconcileLayers();
+  }
+
+  setOnlineMap(grid: OnlineMapGrid | null, snapshot: OnlineMapSnapshot | null): boolean {
+    if ((this.onlineMap?.snapshot ?? null) === snapshot) return false;
+    this.onlineMap = grid && snapshot ? {grid, snapshot, paths: getOnlineMapPaths(grid, snapshot)} : null;
+    return true;
+  }
+
+  redrawScene(reconcile = false): void {
+    if (this.lastFrame) this.show(this.lastFrame, reconcile);
+  }
+
   setFollow(follow: boolean): void {
     this.follow = follow;
   }
 
-  show(frame: SceneFrame): void {
+  holdFrameDraws(): void {
+    this.deck.drawsHeld = true;
+  }
+
+  finishFrameDraws(published: boolean): void {
+    try {
+      if (!published) {
+        // A failed upload may have changed buffers used by the last visible layers.
+        this.lastFrame = null;
+        this.deck.setProps({layers: []});
+      }
+      this.deck.reconcileLayers();
+    } finally {
+      this.deck.drawsHeld = false;
+    }
+    if (published) this.deck.redraw('perception-frame');
+  }
+
+  show(frame: SceneFrame, reconcile = false): void {
+    this.lastFrame = frame;
     const {egoToLocal, annotations, detections, paths, layers} = frame;
     if (this.follow) {
       const target = [...transformPosePoint(egoToLocal, [6, 0, 0])] as Position;
@@ -255,7 +389,7 @@ export class SceneView {
     const edge = MAP.minimum + MAP.width * MAP.cellSize;
     const corner = (x: number, y: number) =>
       [...transformPosePoint(egoToLocal, [x, y, GROUND_HEIGHT])] as Position;
-    const cloud = this.cloud;
+    const cloud = this.sceneFlowCloud ?? this.cloud;
     const toGround = (line: ScenePaths['planned'], lift: number) =>
       line.map(([x, y]) => [...transformPosePoint(egoToLocal, [x, y, GROUND_HEIGHT + lift])] as Position);
     const pathLines: MapLine[] = [];
@@ -370,11 +504,175 @@ export class SceneView {
         widthUnits: 'pixels'
       })
     ];
+    // Optional scene layers.
+    if (frame.dynamicOccupancy) sceneLayers.push(...getOccupancyLayers(frame, frame.dynamicOccupancy));
+
+    if (this.onlineMap) sceneLayers.push(...this.getOnlineMapLayers(layers));
+
     this.deck.setProps({viewState: this.viewState, layers: sceneLayers});
+    if (this.deck.drawsHeld) return;
+    if (reconcile) this.deck.reconcileLayers();
     this.deck.redraw('perception-frame');
   }
 
-  destroy(): void {
-    this.deck.finalize();
+  private getOnlineMapLayers(layers: SceneLayers): (Layer | false)[] {
+    const map = this.onlineMap!;
+    const {grid} = map;
+    if (layers.onlineMapElevation && map.raster === undefined) map.raster = getElevationRaster(grid, map.snapshot);
+    const raster = map.raster;
+    const [x, y] = grid.origin;
+    const right = x + grid.width * grid.cellSize;
+    const top = y + grid.height * grid.cellSize;
+    return [
+      layers.onlineMapElevation && !!raster && new BitmapLayer({
+        id: 'online-map-elevation',
+        image: raster.image,
+        bounds: [[x, top, raster.z], [x, y, raster.z], [right, y, raster.z], [right, top, raster.z]],
+        coordinateSystem: 'cartesian',
+        textureParameters: {minFilter: 'nearest', magFilter: 'nearest'},
+        parameters: {depthWriteEnabled: false}
+      }),
+      layers.onlineMapLines && new PathLayer<MapLine>({
+        id: 'online-map-markings-and-curbs',
+        data: map.paths,
+        coordinateSystem: 'cartesian',
+        getPath: line => line.path,
+        getColor: line => line.color,
+        getWidth: 2.5,
+        widthUnits: 'pixels',
+        parameters: {depthWriteEnabled: false}
+      })
+    ];
   }
+
+  destroy(): void {
+    try {
+      this.deck.finalize();
+    } finally {
+      this.deck.drawsHeld = false;
+    }
+  }
+}
+
+const OCCUPANCY_VELOCITY_COLOR: Color = [105, 235, 240, 255];
+const FORECAST_COLORS: Readonly<Record<number, Color>> = {
+  1: [255, 224, 104, 255],
+  2: [255, 130, 218, 245]
+};
+
+function getOccupancyLayers(frame: SceneFrame, snapshot: DynamicOccupancySnapshot): Layer[] {
+  const layers: Layer[] = [];
+  const ground = (x: number, y: number, lift: number): Position =>
+    [...transformPosePoint(frame.egoToLocal, [x, y, GROUND_HEIGHT + lift])];
+  const makeLayer = (id: string, data: Segment[]) => new LineLayer<Segment>({
+    id,
+    data,
+    coordinateSystem: 'cartesian',
+    getSourcePosition: segment => segment.source,
+    getTargetPosition: segment => segment.target,
+    getColor: segment => segment.color,
+    getWidth: 2,
+    widthUnits: 'pixels',
+    parameters: {depthWriteEnabled: false}
+  });
+
+  if (frame.layers.flowField) {
+    const arrows: Segment[] = [];
+    for (let row = 0; row < MAP.height; row += 4) {
+      for (let column = 0; column < MAP.width; column += 4) {
+        const cell = row * MAP.width + column;
+        if (snapshot.state[cell] !== 3) continue;
+        const x = MAP.minimum + (column + 0.5) * MAP.cellSize;
+        const y = MAP.minimum + (row + 0.5) * MAP.cellSize;
+        const dx = 0.4 * snapshot.velocity[cell * 2];
+        const dy = 0.4 * snapshot.velocity[cell * 2 + 1];
+        const length = Math.hypot(dx, dy);
+        if (!(length > 0) || !Number.isFinite(length)) continue;
+        const head = Math.min(0.35, length * 0.4) / length;
+        const tip = ground(x + dx, y + dy, 0.05);
+        const color = OCCUPANCY_VELOCITY_COLOR;
+        arrows.push({source: ground(x, y, 0.05), target: tip, color});
+        for (const side of [-1, 1]) {
+          const tailX = x + dx - head * (dx + side * dy * 0.5);
+          const tailY = y + dy - head * (dy - side * dx * 0.5);
+          arrows.push({source: tip, target: ground(tailX, tailY, 0.05), color});
+        }
+      }
+    }
+    layers.push(makeLayer('occupancy-velocity', arrows));
+  }
+
+  if (frame.layers.occupancyForecast) {
+    for (const [index, horizon] of (frame.occupancyHorizons ?? []).entries()) {
+      const color = FORECAST_COLORS[horizon];
+      if (!color) continue;
+      const forecast = snapshot.forecast.subarray(index * MAP_CELLS, (index + 1) * MAP_CELLS);
+      const segments: Segment[] = [];
+      for (let row = 0; row < MAP.height; row++) {
+        for (let column = 0; column < MAP.width; column++) {
+          const cell = row * MAP.width + column;
+          if (!(forecast[cell] > 0.5)) continue;
+          const x = MAP.minimum + column * MAP.cellSize;
+          const y = MAP.minimum + row * MAP.cellSize;
+          const right = x + MAP.cellSize;
+          const top = y + MAP.cellSize;
+          const edge = (x0: number, y0: number, x1: number, y1: number) =>
+            segments.push({source: ground(x0, y0, 0.08), target: ground(x1, y1, 0.08), color});
+          if (column === 0 || forecast[cell - 1] <= 0.5) edge(x, y, x, top);
+          if (column === MAP.width - 1 || forecast[cell + 1] <= 0.5) edge(right, y, right, top);
+          if (row === 0 || forecast[cell - MAP.width] <= 0.5) edge(x, y, right, y);
+          if (row === MAP.height - 1 || forecast[cell + MAP.width] <= 0.5) edge(x, top, right, top);
+        }
+      }
+      layers.push(makeLayer(`occupancy-forecast-${horizon}s`, segments));
+    }
+  }
+  return layers;
+}
+
+type ElevationRaster = {image: ImageData; z: number};
+
+function getOnlineMapPaths(grid: OnlineMapGrid, snapshot: OnlineMapSnapshot): MapLine[] {
+  const paths: MapLine[] = [];
+  for (const line of snapshot.lines) {
+    const color: Color = line.kind === ONLINE_MAP_LINE_KIND.marking ? [255, 218, 116, 255] : [84, 226, 235, 255];
+    let path: Position[] = [];
+    for (const [x, y] of line.path) {
+      const cell = mapCell(grid, x, y);
+      const z = snapshot.elevation[cell];
+      if (snapshot.observed[cell] && Number.isFinite(z)) {
+        path.push([x, y, z + 0.04]);
+      } else {
+        if (path.length > 1) paths.push({path, color});
+        path = [];
+      }
+    }
+    if (path.length > 1) paths.push({path, color});
+  }
+  return paths;
+}
+
+function getElevationRaster(grid: OnlineMapGrid, snapshot: OnlineMapSnapshot): ElevationRaster | null {
+  const {observed, elevation} = snapshot;
+  let lowest = Infinity;
+  let highest = -Infinity;
+  for (let cell = 0; cell < observed.length; cell++) {
+    if (!observed[cell] || !Number.isFinite(elevation[cell])) continue;
+    lowest = Math.min(lowest, elevation[cell]);
+    highest = Math.max(highest, elevation[cell]);
+  }
+  if (!Number.isFinite(lowest)) return null;
+
+  const image = new ImageData(grid.width, grid.height);
+  const scale = Math.max(highest - lowest, 0.01);
+  for (let cell = 0; cell < observed.length; cell++) {
+    if (!observed[cell] || !Number.isFinite(elevation[cell])) continue;
+    const amount = (elevation[cell] - lowest) / scale;
+    const pixel = 4 * cell;
+    image.data[pixel] = 38 + 183 * amount;
+    image.data[pixel + 1] = 95 + 88 * amount;
+    image.data[pixel + 2] = 166 - 86 * amount;
+    image.data[pixel + 3] = 148;
+  }
+  return {image, z: lowest - 0.05};
 }

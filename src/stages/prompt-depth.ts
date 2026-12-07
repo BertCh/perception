@@ -12,6 +12,8 @@ import {cameraMembershipFlags, DepthCarry, type DepthCarryPlacement, type DepthR
 export {loadPromptDepthWeights, PROMPTDA_WEIGHTS_URL, type PromptDepthWeights} from '../models/prompt-depth/weights';
 
 export type PromptDepthInputs = {
+  /** Caller-owned output lets downstream graphs survive a scheduling-mode change. */
+  output?: DepthRaster;
   rig: readonly Pick<RigCamera, 'index' | 'width' | 'height'>[];
   /** Packed rgba8 working images, camera-major. */
   rgb: Column<'uint32'>;
@@ -63,6 +65,9 @@ export class PromptDepthStage {
     device: Device, id: string, inputs: PromptDepthInputs, weights: PromptDepthWeights, options: PromptDepthOptions = {}
   ) {
     const allPixels = inputs.rig.length * WORK_PIXELS;
+    if (inputs.output && [inputs.output.depth, inputs.output.validity].some(column => column.length !== allPixels)) {
+      throw new Error('The shared depth output must match the camera-major working raster');
+    }
     if (!allPixels || inputs.rig.some((camera, index) => camera.index !== index || camera.width * camera.height !== WORK_PIXELS) ||
       [inputs.rgb, inputs.promptDepth, inputs.promptValidity].some(column => column.length !== allPixels)) {
       throw new Error('PromptDA-S needs one camera-major working raster per rig camera');
@@ -83,7 +88,7 @@ export class PromptDepthStage {
         depth: this.resources.column(`${id}-${name}depth`, 'float32', allPixels),
         validity: this.resources.column(`${id}-${name}validity`, 'uint32', allPixels)
       });
-      const output = raster('');
+      const output = inputs.output ?? raster('');
       this.depth = output.depth;
       this.validity = output.validity;
       if (options.captureCompletedPrompt) this.completedPrompt = raster('completed-prompt-');

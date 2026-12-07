@@ -1,8 +1,6 @@
 // Optional online-map reflectance metadata. The Arrow table has the same row order as the
 // position/intensity table decoded by ArgoverseLog.loadSweep.
 
-import {load} from '@loaders.gl/core';
-import {ArrowLoader} from '@loaders.gl/tables/arrow';
 import type {Table} from 'apache-arrow';
 
 export const ONLINE_MAP_LASER_COUNT = 64;
@@ -30,14 +28,6 @@ export function readOnlineMapLaserNumbers(table: Table, expectedRows: number): U
     row += chunk.length;
   }
   return numbers;
-}
-
-export async function loadOnlineMapLaserNumbers(
-  base: string, timestamp: bigint, pointCount: number
-): Promise<Uint8Array | undefined> {
-  const prefix = base.endsWith('/') ? base : `${base}/`;
-  const table = (await load(`${prefix}sensors/lidar/${timestamp}.feather`, ArrowLoader, {worker: false})) as unknown as Table;
-  return readOnlineMapLaserNumbers(table, pointCount);
 }
 
 /** Each 16-bit sample has intensity in the low byte and laser number in the high byte. Two

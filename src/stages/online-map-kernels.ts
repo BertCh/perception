@@ -36,16 +36,17 @@ export type OnlineMapInputs = {
   points: Column<'float32x3'>;
   pointCount: Column<'uint32'>;
   groundMask: Column<'uint32'>;
+  lidarReflectance: Column<'uint32'>;
 };
 
 export function addOnlineMapAccumulation(
   graph: StageGraph, grid: OnlineMapGrid, range: number, inputs: OnlineMapInputs,
-  pose: Column<'float32'>, reflectance: Column<'uint32'>, terrain: Column<'uint32'>,
+  pose: Column<'float32'>, terrain: Column<'uint32'>,
   evidence: Column<'uint32'>, histogram: Column<'uint32'>, background: Column<'uint32'>
 ): void {
   const sweepInputs = [
     ['points', inputs.points], ['pointCount', inputs.pointCount], ['ground', inputs.groundMask],
-    ['reflectance', reflectance], ['pose', pose]
+    ['reflectance', inputs.lidarReflectance], ['pose', pose]
   ] as const;
   const rings = Math.ceil(range / INTENSITY_RANGE_BIN);
   const binCount = INTENSITY_BUCKET_COUNT * HISTOGRAM_SHARDS;

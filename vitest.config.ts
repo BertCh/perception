@@ -11,7 +11,11 @@ export default defineConfig({
   cacheDir: 'node_modules/.vitest',
   optimizeDeps: {
     include: [
+      '@loaders.gl/tables/arrow',
+      '@loaders.gl/tables/arrow/parser',
       '@luma-contributors/analysis/analysis-core',
+      '@luma-contributors/analysis/gpu-spatial-analysis',
+      '@luma-contributors/analysis/gpu-terrain',
       '@luma-contributors/analysis/raster-analysis',
       '@luma-contributors/analysis/pointcloud-analysis',
       '@luma.gl/graph/gpu-pointcloud'

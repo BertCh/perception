@@ -55,6 +55,22 @@ describe('AV2 scene-flow reference and metrics', () => {
     expect(totals.foregroundDynamic.correct).toBe(1);
   });
 
+  it.each([
+    {previousX: 9.95, previousY: 0, ns: 100_000_000n, code: classes.foregroundStatic, expected: [0.05, 0, 0]},
+    {previousX: 9.9375, previousY: -0.00002, ns: 125_000_000n,
+      code: classes.foregroundDynamic, expected: [0.0625, 0.00002, 0]}
+  ])('scores perfect packed reference at the motion cutoff ($code)', ({previousX, previousY, ns, code, expected}) => {
+    const previous = {timestampNanoseconds: 0n, egoToLocal: identityPose(), annotations: [box('car', pose(previousX, previousY))]};
+    const current = {timestampNanoseconds: ns, egoToLocal: identityPose(), annotations: [box('car', pose(10))]};
+    const seconds = Number(ns) / 1e9;
+    const {classCode, flow} = sceneFlowReferenceAt([10, 0, 0], false, referenceBoxes(previous, current), seconds);
+    expect(classCode).toBe(code);
+    expect(flow).toEqual([...Float32Array.from(expected)]);
+    const summary = summarizeSceneFlow(scoreSceneFlow([classCode], flow, flow, [1], seconds));
+    expect(summary.epe3Way).toBe(0);
+    expect(code === classes.foregroundStatic ? summary.staticAccuracy : summary.dynamicAccuracy).toBe(1);
+  });
+
   it('balances EPE across classes and counts unknown estimates as uncovered', () => {
     const codes = [classes.foregroundStatic, classes.foregroundDynamic, classes.foregroundDynamic,
       classes.background, classes.background, classes.background, classes.invalid];

@@ -35,7 +35,7 @@ export function isDynamicSceneFlow(flow: SceneFlowVector, seconds: number): bool
 
 // For packed estimates, round the interval, components and squared comparison to float32.
 // Comparing squared lengths keeps an axial displacement at exactly the cutoff static.
-function isDynamicPackedSceneFlow([x, y, z]: SceneFlowVector, seconds: number): boolean {
+export function isDynamicPackedSceneFlow([x, y, z]: SceneFlowVector, seconds: number): boolean {
   const f32 = Math.fround;
   const threshold = f32(f32(seconds) * SCENE_FLOW_DYNAMIC_SPEED);
   const squared = (value: number) => f32(f32(value) ** 2);

@@ -1,9 +1,6 @@
 // Persistent occupancy on consecutive frames of the mirrored Argoverse 2 Sensor log.
 // Both stages ingest the same direct LiDAR and camera evidence. Only ego motion differs.
 
-import {load} from '@loaders.gl/core';
-import {ArrowLoader} from '@loaders.gl/tables/arrow';
-import type {Table} from 'apache-arrow';
 import {describe, expect, it} from 'vitest';
 import {getDrivableOutlines} from '../src/argoverse/hd-map';
 import {PerceptionPipeline} from '../src/perception/pipeline';
@@ -15,7 +12,7 @@ import {ArgoverseOccupancyReference, DynamicOccupancyMetrics} from '../src/stage
 import {ObjectStage} from '../src/stages/objects';
 import {OdometryStage} from '../src/stages/odometry';
 import {getStep, identityPose} from '../src/stages/odometry-trajectory';
-import {closeFrame, collectGPUErrors, createTestDevice, loadFrame, LOG_URL, openMirroredLog, readSignedWords, readWords} from './support/gpu';
+import {closeFrame, collectGPUErrors, createTestDevice, loadFrame, openMirroredLog, readSignedWords, readWords} from './support/gpu';
 
 const log = await openMirroredLog();
 
@@ -106,25 +103,12 @@ function expectQuality(poseSource: PoseSource, result: Report, frames: number): 
   }
 }
 
-async function loadLidarOrigin(): Promise<readonly [number, number, number]> {
-  const table = await load(`${LOG_URL}calibration/egovehicle_SE3_sensor.feather`, ArrowLoader, {
-    worker: false
-  }) as unknown as Table;
-  const names = table.getChild('sensor_name')!;
-  const row = Array.from(names).indexOf('up_lidar');
-  if (row < 0) throw new Error('Extrinsic calibration for up_lidar is missing');
-  return [
-    Number(table.getChild('tx_m')!.get(row)),
-    Number(table.getChild('ty_m')!.get(row)),
-    Number(table.getChild('tz_m')!.get(row))
-  ];
-}
-
 describe.skipIf(!log)('Dynamic occupancy on the Argoverse 2 mirror', () => {
   it('measures occupancy, velocity and forecasts with recorded and LiDAR ego steps', async () => {
     if (!log) return;
     const activeLog = log;
-    const [origin, map] = await Promise.all([loadLidarOrigin(), activeLog.loadMap()]);
+    const origin = activeLog.getLidarOrigin();
+    const map = await activeLog.loadMap();
     const outlines = getDrivableOutlines(map, activeLog.localOrigin);
     const rig = makeRig(activeLog);
     const reference = new ArgoverseOccupancyReference(activeLog);
