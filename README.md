@@ -1,5 +1,7 @@
 # Perception
 
+**Live demo: <https://bertch.github.io/perception/>** (needs a browser with WebGPU, such as Chrome or Edge)
+
 A WebGPU perception demo on one real [Argoverse 2 Sensor](https://www.argoverse.org/av2.html) log.
 Everything between the decoded sensor frames and the pixels on screen runs on the GPU with the
 `@luma-contributors/analysis` toolkit on luma.gl 10, deck.gl 10 and loaders.gl 5. Each toolkit
