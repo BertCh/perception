@@ -6,12 +6,14 @@
   "scripts": {
     "dev": "vite",
     "fetch-data": "node scripts/fetch-argoverse.mjs",
+    "convert-data": "node scripts/convert-feather.mjs",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "vitest run",
+    "test": "vitest run --project node --project headless",
     "test:node": "vitest run --project node",
     "test:headless": "vitest run --project headless",
+    "test:bench": "vitest run --project bench",
     "typecheck:test": "tsc -p tsconfig.test.json"
   },
   "dependencies": {

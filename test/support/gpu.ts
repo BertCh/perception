@@ -28,8 +28,39 @@ export async function openMirroredLog(): Promise<ArgoverseLog | null> {
   return ArgoverseLog.open(LOG_URL);
 }
 
-/** Same decode as the demo's frame loop (src/demo.ts), which tests cannot import. */
+type PendingFrame = {log: ArgoverseLog; rig: readonly RigCamera[]; frameIndex: number; frame: Promise<FrameInputs>};
+let pendingFrame: PendingFrame | null = null;
+
+/**
+ * Same decode as the demo's frame loop (src/demo.ts), which tests cannot import. Each call also
+ * starts decoding the following sweep, so a sequential loop overlaps the next frame's image
+ * decode with this frame's GPU work and readbacks. The caller owns, and closes, every frame it
+ * receives; an unclaimed prefetch is closed when another frame is requested.
+ */
 export async function loadFrame(
+  log: ArgoverseLog,
+  rig: readonly RigCamera[],
+  frameIndex: number
+): Promise<FrameInputs> {
+  const pending = pendingFrame;
+  pendingFrame = null;
+  let frame: Promise<FrameInputs>;
+  if (pending && pending.log === log && pending.rig === rig && pending.frameIndex === frameIndex) {
+    frame = pending.frame;
+  } else {
+    if (pending) void pending.frame.then(closeFrame, () => undefined);
+    frame = decodeFrame(log, rig, frameIndex);
+  }
+  const next = frameIndex + 1;
+  if (next < log.sweepCount) {
+    const prefetched = decodeFrame(log, rig, next);
+    prefetched.catch(() => undefined); // Surfaces, if at all, when the frame is claimed.
+    pendingFrame = {log, rig, frameIndex: next, frame: prefetched};
+  }
+  return frame;
+}
+
+async function decodeFrame(
   log: ArgoverseLog,
   rig: readonly RigCamera[],
   frameIndex: number

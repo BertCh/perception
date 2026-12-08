@@ -9,6 +9,7 @@ export default defineConfig({
     // The toolkit entry points are large barrels. Naming them lets Vite bundle each once up front
     // instead of discovering them, and re-optimizing, on the first page load.
     include: [
+      'apache-arrow',
       '@luma-contributors/analysis/analysis-core',
       '@luma-contributors/analysis/raster-analysis',
       '@luma-contributors/analysis/pointcloud-analysis',

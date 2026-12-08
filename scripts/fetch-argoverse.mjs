@@ -12,6 +12,7 @@ import {dirname, join, resolve} from 'node:path';
 import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {fileURLToPath} from 'node:url';
+import {convertLog} from './convert-feather.mjs';
 
 const BUCKET_URL = 'https://s3.amazonaws.com/argoverse';
 const RING_CAMERAS = [
@@ -187,6 +188,9 @@ async function main() {
   };
   writeFileSync(join(outputDirectory, 'manifest.json'), `${JSON.stringify(manifest, null, 1)}\n`);
   console.log(`Fetched ${fetched} new files into ${outputDirectory}`);
+  // Uncompressed copies of every table, so the browser skips JavaScript LZ4 on each sweep.
+  const converted = await convertLog(outputDirectory);
+  console.log(`Wrote ${converted} uncompressed Arrow copies`);
 }
 
 main().catch(error => {

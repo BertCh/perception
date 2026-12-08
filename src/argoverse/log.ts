@@ -8,7 +8,7 @@
 import {load} from '@loaders.gl/core';
 import {ImageLoader} from '@loaders.gl/images/image';
 import {ArrowLoader} from '@loaders.gl/tables/arrow';
-import type {Table} from 'apache-arrow';
+import {tableFromIPC, type Table} from 'apache-arrow';
 import {
   composePoseRecords,
   invertPoseRecord,
@@ -74,6 +74,11 @@ export type LogManifest = {
   sweeps: string[];
   cameras: Record<string, string[]>;
   mapArchive: string | null;
+  /**
+   * '.arrow' when `npm run convert-data` has written uncompressed Arrow IPC copies beside the
+   * LZ4 Feather tables. Absent on older mirrors, which are read from the Feather files.
+   */
+  tableExtension?: '.arrow';
 };
 
 function makePose(
@@ -131,8 +136,18 @@ function findNearestIndex(sorted: BigInt64Array | readonly bigint[], target: big
   return low;
 }
 
-async function loadTable(url: string): Promise<Table> {
-  return (await load(url, ArrowLoader, {worker: false})) as unknown as Table;
+/**
+ * Reads one table, named by its path with the `.feather` extension. The uncompressed copy skips
+ * JavaScript LZ4 decompression on the main thread (about 90 ms per LiDAR sweep in Chromium).
+ */
+async function loadTable(base: string, featherPath: string, extension: LogManifest['tableExtension']): Promise<Table> {
+  if (extension === '.arrow') {
+    const url = base + featherPath.replace(/\.feather$/, extension);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Argoverse table ${url} failed with HTTP ${response.status}`);
+    return tableFromIPC(new Uint8Array(await response.arrayBuffer()));
+  }
+  return (await load(base + featherPath, ArrowLoader, {worker: false})) as unknown as Table;
 }
 
 export class ArgoverseLog {
@@ -159,7 +174,7 @@ export class ArgoverseLog {
         'calibration/egovehicle_SE3_sensor.feather',
         'city_SE3_egovehicle.feather',
         'annotations.feather'
-      ].map(name => loadTable(base + name))
+      ].map(name => loadTable(base, name, manifest.tableExtension))
     );
     return new ArgoverseLog(base, manifest, intrinsics, extrinsics, poses, annotations);
   }
@@ -296,7 +311,7 @@ export class ArgoverseLog {
 
   async loadSweep(sweepIndex: number): Promise<LidarSweep> {
     const timestampNanoseconds = this.sweepTimestamps[sweepIndex];
-    const table = await loadTable(`${this.base}sensors/lidar/${timestampNanoseconds}.feather`);
+    const table = await loadTable(this.base, `sensors/lidar/${timestampNanoseconds}.feather`, this.manifest.tableExtension);
     const positions = new Float32Array(table.numRows * 3);
     const intensities = new Uint8Array(table.numRows);
     for (const [axis, name] of ['x', 'y', 'z'].entries()) {

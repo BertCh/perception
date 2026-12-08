@@ -32,6 +32,10 @@ npm run fetch-data   # mirrors 8 s of one log, about 330 MB, into public/data (g
 npm run dev
 ```
 
+`fetch-data` also writes uncompressed Arrow copies of the LZ4 Feather tables, which the reader
+parses in under a millisecond instead of about 90 ms per LiDAR sweep. For a mirror fetched before
+that step, run `npm run convert-data` once (see [DATA.md](DATA.md)).
+
 `.npmrc` sets `install-links=true`, so npm copies the toolkit build into `node_modules` instead of
 linking it. After rebuilding the toolkit, reinstall it to pick the build up
 (`rm -rf node_modules/@luma-contributors && npm install`).
@@ -158,6 +162,7 @@ grid offset and pose source, before scoring.
 npm test               # node and headless WebGPU projects
 npm run test:node      # geometry and trajectory maths
 npm run test:headless  # GPU stages in headless Chromium
+npm run test:bench     # whole-log calibrations (*.bench.browser.spec.ts), about a minute of GPU
 npm run typecheck:test
 ```
 

@@ -45,7 +45,12 @@ A different log is opened with `?log=<uuid>` in the page URL once it has been mi
 | `annotations.feather` | 3D boxes and track ids: the reference for obstacles and objects |
 | `map/log_map_archive_*.json` | Lane boundaries, crosswalks and drivable areas |
 
-The feather files are LZ4-compressed Arrow IPC, read in the browser with the loaders.gl `ArrowLoader`.
+The feather files are LZ4-compressed Arrow IPC. Decompressing LZ4 in JavaScript costs about 90 ms
+per LiDAR sweep on the browser's main thread, so `fetch-data` also writes an uncompressed Arrow IPC
+copy (`.arrow`, about 15% larger) beside each table and sets `tableExtension` in the manifest; the
+log reader then parses the copies with `apache-arrow` in under a millisecond. For a mirror fetched
+before this step, run `npm run convert-data`. Without the copies the reader falls back to the
+feather files through the loaders.gl `ArrowLoader`.
 
 ## Hosted spatiotemporal tiles
 
