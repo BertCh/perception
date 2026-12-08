@@ -75,9 +75,23 @@ displayed sweep while paused or on the next sweep during playback. Layer control
   sweeps and at the last sweep. While paused, it extracts whenever the latest sweep is newer
   than the snapshot.
 
-The occupancy layer controls use `occupancyVelocity` and `occupancyForecast`. The online map
-layer controls use `onlineMapLines` and `onlineMapElevation`. Each of these URL flags is present
-when its layer is selected.
+### Sharing a view
+
+The URL always describes what is on screen, so it can be copied as is, or with **Copy link** in the
+transport bar. Only choices that differ from the defaults appear:
+
+- `source=` `camera`, `fused`, `learned` or `learned-lidar` (default `lidar`), and `overlay=`
+  `none` or `flow` (default `depth`).
+- One flag per scene layer: `cloud`, `occupancyMap`, `boxes`, `detections`, `lanes`, `drivable`,
+  `referenceMap`, `route`, `trajectory`, `occupancyVelocity`, `occupancyForecast`,
+  `onlineMapLines` and `onlineMapElevation`. A bare flag turns the layer on, `=0` turns it off.
+  `labelColors` colours LiDAR by ground and object; `follow=0` parks the camera.
+- `frame=` is the sweep, counted from 1 as in the transport. It updates while paused; Copy link
+  takes the current frame during playback too.
+- `camera=orbit,pitch,zoom`, in degrees and deck.gl zoom, then `,x,y,z` in log-local metres when
+  the camera is not following the car.
+
+A link that names a learned source falls back to LiDAR when the weights cannot be loaded.
 
 ## What is compared
 
@@ -193,6 +207,7 @@ formatting (`comparisons.node.spec.ts`) and scheduling and reference maths.
 | `src/stages/learned-schedule.ts` | Adaptive per-model decisions and camera history |
 | `src/frame-work.ts` | Frame and options handoff and live resource ownership |
 | `src/feature-options.ts` | URL parameters for opt-in features |
+| `src/view-url.ts` | The shareable view: display choices, frame and camera in the URL |
 | `test/` | Node and WebGPU specs |
 | `src/models/prompt-depth/` | Prompt Depth Anything ViT-S in WGSL, its sparse prompt and surface filter |
 | `src/view/` | Camera strip and occupancy texture (luma.gl), 3D scene (deck.gl) |

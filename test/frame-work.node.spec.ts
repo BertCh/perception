@@ -1,6 +1,7 @@
 import {describe, expect, it, vi} from 'vitest';
 import {FrameWork, FeatureResource} from '../src/frame-work';
-import {readFeatureOptions, readUrlLayers, writeFeatureOptions, writeUrlLayer} from '../src/feature-options';
+import {readFeatureOptions, writeFeatureOptions} from '../src/feature-options';
+import {DEFAULT_OPTIONS, DEFAULT_SCENE_CAMERA, formatSearch, readViewUrl, writeViewUrl} from '../src/view-url';
 
 function defer() {
   let resolve!: () => void;
@@ -128,19 +129,68 @@ describe('feature URL settings', () => {
   });
 });
 
-it('round-trips the four layer preferences without changing feature settings or unrelated parameters', () => {
-  const params = new URLSearchParams('occupancy=recorded&onlineMap=odometry&tokens=400&profile');
-  for (const layer of ['flowField', 'occupancyForecast', 'onlineMapLines', 'onlineMapElevation'] as const) {
-    writeUrlLayer(params, layer, true);
-  }
-  expect(readUrlLayers(new URLSearchParams(params.toString()))).toEqual({
-    flowField: true, occupancyForecast: true, onlineMapLines: true, onlineMapElevation: true
+describe('shareable view URL', () => {
+  const unrelated = 'tokens=400&profile&groups=4&log=abc';
+
+  it('keeps the original layer flags working', () => {
+    const {options} = readViewUrl(new URLSearchParams('occupancy=recorded&occupancyVelocity&onlineMapLines'));
+    expect(options.layers).toEqual({...DEFAULT_OPTIONS.layers, flowField: true, onlineMapLines: true});
+    expect(options.features.occupancy).toBe('recorded');
   });
-  writeUrlLayer(params, 'flowField', false);
-  writeUrlLayer(params, 'onlineMapElevation', false);
-  expect(Object.fromEntries(params)).toEqual({
-    occupancy: 'recorded', onlineMap: 'odometry', tokens: '400', profile: '',
-    occupancyForecast: '', onlineMapLines: ''
+
+  it('writes nothing for the defaults and leaves unrelated parameters alone', () => {
+    const params = new URLSearchParams(unrelated);
+    const view = readViewUrl(params);
+    expect(view).toEqual({
+      options: {...DEFAULT_OPTIONS, features: readFeatureOptions(new URLSearchParams())},
+      frame: 0,
+      camera: DEFAULT_SCENE_CAMERA
+    });
+    writeViewUrl(params, view);
+    expect(params.toString()).toBe(new URLSearchParams(unrelated).toString());
+  });
+
+  it('round-trips every display choice, the frame and a parked camera', () => {
+    const params = new URLSearchParams(unrelated);
+    const view = {
+      options: {
+        source: 'fused' as const,
+        overlay: 'flow' as const,
+        labelColors: true,
+        follow: false,
+        layers: {...DEFAULT_OPTIONS.layers, cloud: false, map: false, reference: true, occupancyForecast: true},
+        features: {...readFeatureOptions(new URLSearchParams()), schedule: 'adaptive' as const, k: 3 as const, sceneFlow: 'odometry' as const}
+      },
+      frame: 41,
+      camera: {orbit: -95.04, pitch: 61.2, zoom: 4.123, target: [12.34, -5.66, 0.04] as [number, number, number]}
+    };
+    writeViewUrl(params, view);
+    expect(Object.fromEntries(params)).toMatchObject({
+      source: 'fused', overlay: 'flow', labelColors: '', follow: '0', cloud: '0', occupancyMap: '0',
+      referenceMap: '', occupancyForecast: '', schedule: 'adaptive', k: '3', sceneFlow: 'odometry',
+      frame: '42', camera: '-95,61.2,4.12,12.3,-5.7,0', tokens: '400', profile: '', groups: '4', log: 'abc'
+    });
+    expect(readViewUrl(new URLSearchParams(params.toString()))).toEqual({
+      ...view,
+      camera: {orbit: -95, pitch: 61.2, zoom: 4.12, target: [12.3, -5.7, 0]}
+    });
+  });
+
+  it('formats a readable query that parses back to the same parameters', () => {
+    const params = new URLSearchParams('camera=-40,60,4.5&cloud=0&referenceMap&log=a b');
+    expect(formatSearch(params)).toBe('?camera=-40,60,4.5&cloud=0&referenceMap&log=a+b');
+    expect(Object.fromEntries(new URLSearchParams(formatSearch(params)))).toEqual(Object.fromEntries(params));
+    expect(formatSearch(new URLSearchParams())).toBe('');
+  });
+
+  it('drops the camera target while following, and ignores values it cannot read', () => {
+    const params = new URLSearchParams('camera=10,20,30,1,2,3&source=sonar&overlay=x&frame=-4');
+    const view = readViewUrl(params);
+    expect(view.camera).toEqual({orbit: 10, pitch: 20, zoom: 8, target: null});
+    expect(view.options.source).toBe(DEFAULT_OPTIONS.source);
+    expect(view.options.overlay).toBe(DEFAULT_OPTIONS.overlay);
+    expect(view.frame).toBe(0);
+    expect(readViewUrl(new URLSearchParams('camera=1,2')).camera).toEqual(DEFAULT_SCENE_CAMERA);
   });
 });
 

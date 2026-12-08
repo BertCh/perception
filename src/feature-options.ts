@@ -54,30 +54,3 @@ export function featureSettingsChanged(current: FeatureOptions, next: FeatureOpt
     current.sceneFlow !== next.sceneFlow ||
     (next.sceneFlow !== 'off' && current.sceneFlowView !== next.sceneFlowView);
 }
-
-const LAYER_PARAMETERS = {
-  flowField: 'occupancyVelocity',
-  occupancyForecast: 'occupancyForecast',
-  onlineMapLines: 'onlineMapLines',
-  onlineMapElevation: 'onlineMapElevation'
-} as const;
-
-export type UrlLayer = keyof typeof LAYER_PARAMETERS;
-
-export function isUrlLayer(key: string): key is UrlLayer {
-  return Object.hasOwn(LAYER_PARAMETERS, key);
-}
-
-export function readUrlLayers(params: URLSearchParams): Record<UrlLayer, boolean> {
-  return {
-    flowField: params.has(LAYER_PARAMETERS.flowField),
-    occupancyForecast: params.has(LAYER_PARAMETERS.occupancyForecast),
-    onlineMapLines: params.has(LAYER_PARAMETERS.onlineMapLines),
-    onlineMapElevation: params.has(LAYER_PARAMETERS.onlineMapElevation)
-  };
-}
-
-export function writeUrlLayer(params: URLSearchParams, key: UrlLayer, enabled: boolean): void {
-  if (enabled) params.set(LAYER_PARAMETERS[key], '');
-  else params.delete(LAYER_PARAMETERS[key]);
-}

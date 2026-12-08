@@ -10,7 +10,8 @@ import {
   type OverlayKind
 } from './demo';
 import {RING_CAMERA_NAMES} from './argoverse/log';
-import {isUrlLayer, readFeatureOptions, readUrlLayers, writeFeatureOptions, writeUrlLayer, type FeatureOptions} from './feature-options';
+import type {FeatureOptions} from './feature-options';
+import {formatSearch, readViewUrl, writeViewUrl, type SceneCamera} from './view-url';
 
 /** Left-to-right order of the camera strip, as a panorama around the car. */
 const STRIP_ORDER = [
@@ -48,28 +49,6 @@ const POINT_LABELS: Record<DepthSource, string> = {
 };
 
 const OVERLAY_LABELS: Record<OverlayKind, string> = {none: 'Off', depth: 'Depth', flow: 'Flow'};
-
-const DEFAULT_OPTIONS: Omit<DemoOptions, 'features'> = {
-  source: 'lidar',
-  labelColors: false,
-  overlay: 'depth',
-  layers: {
-    cloud: true,
-    map: true,
-    boxes: true,
-    lanes: true,
-    drivable: true,
-    reference: false,
-    detections: true,
-    route: true,
-    trajectory: true,
-    flowField: false,
-    occupancyForecast: false,
-    onlineMapLines: false,
-    onlineMapElevation: false
-  },
-  follow: true
-};
 
 const LAYER_LABELS: [keyof DemoOptions['layers'], string][] = [
   ['cloud', 'Point cloud'],
@@ -123,20 +102,29 @@ export default function App() {
   const cameraCanvases = useRef<(HTMLCanvasElement | null)[]>([]);
   const demo = useRef<Demo | null>(null);
   const [state, setState] = useState<DemoState>(INITIAL_STATE);
-  const [options, setOptions] = useState<DemoOptions>(() => {
-    const params = new URLSearchParams(location.search);
-    return {...DEFAULT_OPTIONS, features: readFeatureOptions(params), layers: {...DEFAULT_OPTIONS.layers, ...readUrlLayers(params)}};
-  });
+  const [initial] = useState(() => readViewUrl(new URLSearchParams(location.search)));
+  const [options, setOptions] = useState<DemoOptions>(initial.options);
   const latestOptions = useRef(options);
+  // The frame the URL names until the first frame is up, then the paused frame; playback leaves it alone.
+  const urlFrame = useRef(initial.frame);
+  const camera = useRef<SceneCamera>(initial.camera);
+  const cameraWrite = useRef(0);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     const scene = sceneCanvas.current;
     const cameras = cameraCanvases.current.filter(canvas => canvas !== null);
     if (!scene || cameras.length !== RING_CAMERA_NAMES.length) return;
     let disposed = false;
+    const onCamera = (next: SceneCamera) => {
+      camera.current = next;
+      // Dragging fires per pointer move; write the URL once the camera settles.
+      clearTimeout(cameraWrite.current);
+      cameraWrite.current = window.setTimeout(writeUrl, 300);
+    };
     Demo.create(scene, cameras, latestOptions.current, next => {
       if (!disposed) setState(next);
-    }).then(
+    }, {...initial, onCamera}).then(
       created => {
         if (disposed) created.destroy();
         else {
@@ -157,10 +145,11 @@ export default function App() {
     );
     return () => {
       disposed = true;
+      clearTimeout(cameraWrite.current);
       demo.current?.destroy();
       demo.current = null;
     };
-  }, []);
+  }, [initial]);
 
   // Changes apply to the latest options, not the ones captured by the last render, so that two
   // changes in one tick both land.
@@ -172,24 +161,52 @@ export default function App() {
   }
 
   function updateFeature<Key extends keyof FeatureOptions>(key: Key, value: FeatureOptions[Key]) {
-    const features = {...latestOptions.current.features, [key]: value};
-    const url = new URL(location.href);
-    writeFeatureOptions(url.searchParams, features, key === 'k' ? 'schedule' : key === 'sceneFlowView' ? 'sceneFlow' : key);
-    if (url.href !== location.href) history.replaceState(history.state, '', url);
-    update(current => ({...current, features}));
+    update(current => ({...current, features: {...current.features, [key]: value}}));
   }
 
   function updateLayer(key: keyof DemoOptions['layers'], checked: boolean) {
-    if (isUrlLayer(key)) {
-      const url = new URL(location.href);
-      writeUrlLayer(url.searchParams, key, checked);
-      if (url.href !== location.href) history.replaceState(history.state, '', url);
-    }
     update(current => ({...current, layers: {...current.layers, [key]: checked}}));
   }
 
-  const {features} = options;
+  function shareUrl(frame = urlFrame.current): URL {
+    const url = new URL(location.href);
+    const params = new URLSearchParams(url.search);
+    writeViewUrl(params, {options: latestOptions.current, frame, camera: camera.current});
+    url.search = formatSearch(params);
+    return url;
+  }
+
+  function writeUrl() {
+    const url = shareUrl();
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }
+
+  async function copyLink() {
+    const url = shareUrl(ready ? state.frameIndex : urlFrame.current);
+    try {
+      await navigator.clipboard.writeText(url.href);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (error) {
+      console.warn('Could not copy the link', error);
+    }
+  }
+
   const ready = state.phase === 'running';
+  useEffect(() => {
+    if (ready && !state.playing) urlFrame.current = state.frameIndex;
+    writeUrl();
+    // writeUrl reads the latest options and camera from refs.
+  }, [options, ready, state.playing, state.frameIndex]);
+
+  // A link may name a learned source on a browser that could not load the weights.
+  useEffect(() => {
+    if (ready && !state.learnedAvailable && latestOptions.current.source.startsWith('learned')) {
+      update(current => ({...current, source: 'lidar'}));
+    }
+  }, [ready, state.learnedAvailable]);
+
+  const {features} = options;
   return (
     <div className="app">
       <header className="masthead">
@@ -394,6 +411,13 @@ export default function App() {
         <output>
           {state.seconds.toFixed(1)} s · frame {state.frameIndex + 1} of {state.frameCount}
         </output>
+        <button
+          className="share"
+          title="Copy a link to this view: the display choices, the frame and the camera"
+          onClick={() => void copyLink()}
+        >
+          {copied ? 'Copied' : 'Copy link'}
+        </button>
         <small>{state.attribution}</small>
       </footer>
     </div>

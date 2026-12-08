@@ -14,6 +14,7 @@ import {addKernel, GPUResources, StageGraph, type Column} from '../gpu/resources
 import {mapCell, type OnlineMapGrid} from '../stages/online-map-grid';
 import type {OnlineMapSnapshot} from '../stages/online-map';
 import {ONLINE_MAP_LINE_KIND} from '../stages/online-map-vectorise';
+import {DEFAULT_SCENE_CAMERA, SCENE_ZOOM_RANGE, type SceneCamera} from '../view-url';
 import type {DynamicOccupancySnapshot} from '../stages/dynamic-occupancy';
 import type {SceneFlowEstimate} from '../stages/scene-flow-camera';
 import {SCENE_FLOW_FINITE_WGSL} from '../stages/scene-flow-ego-motion';
@@ -212,6 +213,12 @@ export class SceneView {
   private readonly mapImage: Texture;
   private viewState: OrbitViewState;
   private follow = true;
+  /** The point the follow camera tracks, 6 m ahead of the car, in log-local metres. */
+  private followAnchor: Position | null = null;
+  /** The user's pan away from the follow anchor, in log-local metres; it moves with the car. */
+  private followOffset: [number, number, number] = [0, 0, 0];
+  /** Called after the user moves the camera, with whether it still follows the car. */
+  onCameraChange: ((camera: SceneCamera, follow: boolean) => void) | null = null;
   private laneLines: readonly MapLine[] = [];
   private drivableOutlines: readonly MapLine[] = [];
   private referenceCloud: ReferenceCloud | null = null;
@@ -229,11 +236,11 @@ export class SceneView {
     this.mapImage = mapImage;
     this.viewState = {
       target: [0, 0, 0],
-      zoom: 3.4,
-      minZoom: 0.5,
-      maxZoom: 8,
-      rotationX: 38,
-      rotationOrbit: -120
+      zoom: DEFAULT_SCENE_CAMERA.zoom,
+      minZoom: SCENE_ZOOM_RANGE[0],
+      maxZoom: SCENE_ZOOM_RANGE[1],
+      rotationX: DEFAULT_SCENE_CAMERA.pitch,
+      rotationOrbit: DEFAULT_SCENE_CAMERA.orbit
     };
     let onLoad!: () => void;
     let rejectStartup!: (error: Error) => void;
@@ -253,13 +260,41 @@ export class SceneView {
       height: '100%',
       views: new OrbitView({id: 'scene', controller: true, orbitAxis: 'Z'}),
       viewState: this.viewState,
-      onViewStateChange: ({viewState, interactionState}) => {
-        // Panning releases the follow camera; rotating and zooming keep it.
-        if (interactionState.isPanning) this.follow = false;
+      onViewStateChange: ({viewState}) => {
+        // While following, every interaction is relative to the car: keep where the target
+        // now sits as an offset from the follow anchor, so the camera keeps tracking the car.
         this.viewState = viewState as OrbitViewState;
+        const target = this.viewState.target as Position | undefined;
+        if (this.follow && this.followAnchor && target) {
+          const anchor = this.followAnchor;
+          this.followOffset = [target[0] - anchor[0], target[1] - anchor[1], (target[2] ?? 0) - (anchor[2] ?? 0)];
+        }
         this.deck.setProps({viewState: this.viewState});
+        this.onCameraChange?.(this.camera, this.follow);
       }
     });
+  }
+
+  get camera(): SceneCamera {
+    const {rotationOrbit = 0, rotationX = 0, zoom, target} = this.viewState;
+    return {
+      orbit: rotationOrbit,
+      pitch: rotationX,
+      zoom: typeof zoom === 'number' ? zoom : DEFAULT_SCENE_CAMERA.zoom,
+      target: this.follow ? null : [...(target as Position)]
+    };
+  }
+
+  /** Point the camera; a target only takes while the camera is not following the car. */
+  setCamera(camera: SceneCamera): void {
+    this.viewState = {
+      ...this.viewState,
+      rotationOrbit: camera.orbit,
+      rotationX: camera.pitch,
+      zoom: camera.zoom,
+      ...(camera.target && !this.follow ? {target: camera.target} : {})
+    };
+    this.deck.setProps({viewState: this.viewState});
   }
 
   setLanes(lines: readonly MapLine[]): void {
@@ -302,7 +337,9 @@ export class SceneView {
     if (this.lastFrame) this.show(this.lastFrame, reconcile);
   }
 
+  /** Turning follow on recentres on the car; turning it off leaves the camera where it is. */
   setFollow(follow: boolean): void {
+    if (follow && !this.follow) this.followOffset = [0, 0, 0];
     this.follow = follow;
   }
 
@@ -327,8 +364,11 @@ export class SceneView {
   show(frame: SceneFrame, reconcile = false): void {
     this.lastFrame = frame;
     const {egoToLocal, annotations, detections, paths, layers} = frame;
+    const anchor = [...transformPosePoint(egoToLocal, [6, 0, 0])] as Position;
+    this.followAnchor = anchor;
     if (this.follow) {
-      const target = [...transformPosePoint(egoToLocal, [6, 0, 0])] as Position;
+      const [dx, dy, dz] = this.followOffset;
+      const target: Position = [anchor[0] + dx, anchor[1] + dy, (anchor[2] ?? 0) + dz];
       this.viewState = {...this.viewState, target};
     }
 

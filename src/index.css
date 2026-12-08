@@ -376,6 +376,17 @@ body {
   cursor: pointer;
 }
 
+.transport .share {
+  min-width: 88px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
 .transport .play:disabled {
   color: var(--text-muted);
   cursor: default;

@@ -48,6 +48,7 @@ import {OdometryStage, type OdometryStep} from './stages/odometry';
 import {composePoses, getStep, identityPose, scoreTrajectory, type TrajectoryScore} from './stages/odometry-trajectory';
 import {GPUResources, readColumn} from './gpu/resources';
 import {FeatureResource, FrameWork} from './frame-work';
+import {DEPTH_SOURCES, LEARNED_KINDS, type DepthSource, type LearnedKind, type OverlayKind, type SceneCamera} from './view-url';
 import {featureSettingsChanged, type FeatureOptions, type PoseSource} from './feature-options';
 import type {DepthRaster} from './stages/depth-carry';
 import {InferenceSignalStage} from './stages/inference-schedule';
@@ -80,19 +81,8 @@ const PREFETCH_FRAMES = 4;
 const ONLINE_MAP_EXTRACTION_INTERVAL = 20;
 
 export type {Comparison};
+export {DEPTH_SOURCES, LEARNED_KINDS, OVERLAY_KINDS, type DepthSource, type LearnedKind, type OverlayKind} from './view-url';
 
-/**
- * Which depth builds the scene: LiDAR returns, motion stereo on the ring cameras alone, the two
- * fused, or a learned model (MoGe-2) on each camera image, scaled by motion stereo.
- */
-export type DepthSource = 'lidar' | 'camera' | 'fused' | LearnedKind;
-export const DEPTH_SOURCES: readonly DepthSource[] = ['lidar', 'camera', 'fused', 'learned', 'learned-lidar'];
-/**
- * The learned sources share one MoGe-2 run and differ in what fixes its scale: motion stereo
- * (camera-only), or half of the LiDAR returns, the other half scoring it.
- */
-export type LearnedKind = 'learned' | 'learned-lidar';
-export const LEARNED_KINDS: readonly LearnedKind[] = ['learned', 'learned-lidar'];
 const isLearned = (source: DepthSource): source is LearnedKind => source === 'learned' || source === 'learned-lidar';
 type LearnedReadout = {cameras: LearnedCameraSummary[]; coverage: number; points: number};
 type LearnedModel = 'MoGe-2' | 'PromptDA';
@@ -158,9 +148,6 @@ type FrameResults = {
   sceneFlow: SceneFlowReadouts | null;
 };
 
-/** What is drawn over the camera strip. */
-export type OverlayKind = 'none' | 'depth' | 'flow';
-export const OVERLAY_KINDS: readonly OverlayKind[] = ['none', 'depth', 'flow'];
 
 export type DemoOptions = {
   source: DepthSource;
@@ -173,6 +160,13 @@ export type DemoOptions = {
   overlay: OverlayKind;
   layers: SceneLayers;
   follow: boolean;
+};
+
+/** Where a session starts, and who hears about the camera moving. */
+export type DemoStart = {
+  frame?: number;
+  camera?: SceneCamera;
+  onCamera?: (camera: SceneCamera, follow: boolean) => void;
 };
 
 export type DemoState = {
@@ -279,7 +273,8 @@ export class Demo {
     sceneCanvas: HTMLCanvasElement,
     cameraCanvases: HTMLCanvasElement[],
     options: DemoOptions,
-    onState: (state: DemoState) => void
+    onState: (state: DemoState) => void,
+    start: DemoStart = {}
   ): Promise<Demo> {
     onState({...INITIAL_STATE, message: 'Opening the Argoverse 2 log…'});
     const logId = new URLSearchParams(location.search).get('log') ?? DEFAULT_LOG_ID;
@@ -327,7 +322,9 @@ export class Demo {
       await demo.scene.ready;
       demo.scene.setLanes(getMapLines(map, log.localOrigin));
       demo.scene.setDrivableOutlines(drivableOutlines);
-      demo.start();
+      if (start.camera) demo.scene.setCamera(start.camera);
+      demo.scene.onCameraChange = start.onCamera ?? null;
+      demo.start(start.frame ?? 0);
       demo.loadReference();
       return demo;
     } catch (error) {
@@ -686,9 +683,9 @@ export class Demo {
     return Object.fromEntries(entries);
   }
 
-  private start(): void {
+  private start(frameIndex: number): void {
     this.emit({});
-    void this.work.request(0);
+    void this.work.request(Math.max(0, Math.min(this.log.sweepCount - 1, Math.round(frameIndex))));
     const tick = (now: number) => {
       if (this.destroyed) return;
       if (this.state.playing && !this.work.busy && now - this.lastAdvance >= FRAME_MILLISECONDS) {
