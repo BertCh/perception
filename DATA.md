@@ -96,8 +96,10 @@ them in a build without their licence and attribution.
 `.github/workflows/pages.yml` builds and deploys the demo, with its data, on every push to `main`.
 Nothing from the dataset or the weights goes into git:
 
-- It checks out the toolkit beside the repo at `TOOLKIT_REF` and builds it. Bump that commit to
-  deploy against a newer toolkit.
+- It downloads the toolkit build, `pages-toolkit.tgz`, from the `pages-toolkit-v1` release of this
+  repository and unpacks it where the `file:` dependency points. To deploy against a newer
+  toolkit, run `npm pack` in `../luma-contributors/modules/analysis` after building, publish the
+  tarball (renamed `pages-toolkit.tgz`) as a new release, and change `PAGES_TOOLKIT`.
 - It runs `npm run fetch-data`, which mirrors the log slice from the Argoverse S3 bucket, and
   caches the mirror between runs.
 - It downloads `pages-models.tar` from the `pages-models-v1` release of this repository: the

@@ -1,7 +1,8 @@
 name: pages
 
 # Builds the demo with its data and deploys it to GitHub Pages.
-#  - The toolkit is checked out beside this repo at TOOLKIT_REF and built, as for local work.
+#  - The toolkit build comes from the PAGES_TOOLKIT release of this repo (an npm pack of
+#    @luma-contributors/analysis), unpacked where package.json's file: dependency points.
 #  - The Argoverse 2 log slice is mirrored from the dataset's public S3 bucket (cached between runs).
 #  - The converted model weights come from the PAGES_MODELS release of this repo (see DATA.md).
 # Argoverse 2 is CC BY-NC-SA 4.0: the deployed site is a non-commercial demo with attribution.
@@ -21,8 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TOOLKIT_REPO: BertCh/luma-contributors
-  TOOLKIT_REF: 0b7b556851ea5f0005e6a487e5ad1160a8367c92
+  PAGES_TOOLKIT: pages-toolkit-v1
   PAGES_MODELS: pages-models-v1
 
 jobs:
@@ -34,25 +34,18 @@ jobs:
         with:
           path: perception
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          repository: ${{ env.TOOLKIT_REPO }}
-          ref: ${{ env.TOOLKIT_REF }}
-          path: luma-contributors
-
       - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
         with:
-          node-version-file: luma-contributors/.nvmrc
+          node-version: 22.23.4
 
-      - name: Build the toolkit
-        working-directory: luma-contributors
+      # Where package.json's file:../luma-contributors/modules/analysis dependency resolves.
+      - name: Download the toolkit build
         env:
-          NODE_OPTIONS: --max-old-space-size=8192
+          GH_TOKEN: ${{ github.token }}
         run: |
-          corepack enable
-          corepack prepare yarn@4.13.0 --activate
-          yarn install --immutable
-          yarn build
+          mkdir -p luma-contributors/modules/analysis
+          gh release download "$PAGES_TOOLKIT" --repo "$GITHUB_REPOSITORY" --pattern pages-toolkit.tgz --output - \
+            | tar -xz --strip-components=1 -C luma-contributors/modules/analysis
 
       - name: Install the demo
         working-directory: perception
