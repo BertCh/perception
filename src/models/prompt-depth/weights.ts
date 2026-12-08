@@ -1,5 +1,5 @@
 /** Converted PromptDA-S weights served from the local, gitignored model mirror. */
-export const PROMPTDA_WEIGHTS_URL = '/data/models/promptda-vits/';
+export const PROMPTDA_WEIGHTS_URL = `${import.meta.env.BASE_URL}data/models/promptda-vits/`;
 const LAYOUT_FILE = 'promptda-vits-layout.json';
 
 type Tensor = {buffer: number; offset: number; shape: number[]};

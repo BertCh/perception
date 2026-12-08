@@ -42,6 +42,9 @@ linking it. After rebuilding the toolkit, reinstall it to pick the build up
 
 The data is CC BY-NC-SA 4.0 and is not in this repository. See [DATA.md](DATA.md).
 
+The demo is deployed to GitHub Pages, with its data, by `.github/workflows/pages.yml`. See
+[DATA.md](DATA.md#github-pages).
+
 Add `?profile` to the URL to list GPU time per stage in the left panel. Profiling waits for the
 queue after every stage, so playback is slower while it is on.
 

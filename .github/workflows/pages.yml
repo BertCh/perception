@@ -1,0 +1,101 @@
+name: pages
+
+# Builds the demo with its data and deploys it to GitHub Pages.
+#  - The toolkit is checked out beside this repo at TOOLKIT_REF and built, as for local work.
+#  - The Argoverse 2 log slice is mirrored from the dataset's public S3 bucket (cached between runs).
+#  - The converted model weights come from the PAGES_MODELS release of this repo (see DATA.md).
+# Argoverse 2 is CC BY-NC-SA 4.0: the deployed site is a non-commercial demo with attribution.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  TOOLKIT_REPO: BertCh/luma-contributors
+  TOOLKIT_REF: 0b7b556851ea5f0005e6a487e5ad1160a8367c92
+  PAGES_MODELS: pages-models-v1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: perception
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.TOOLKIT_REPO }}
+          ref: ${{ env.TOOLKIT_REF }}
+          path: luma-contributors
+
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+        with:
+          node-version-file: luma-contributors/.nvmrc
+
+      - name: Build the toolkit
+        working-directory: luma-contributors
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          corepack enable
+          corepack prepare yarn@4.13.0 --activate
+          yarn install --immutable
+          yarn build
+
+      - name: Install the demo
+        working-directory: perception
+        run: npm ci
+
+      - name: Restore the Argoverse mirror
+        uses: actions/cache@v4
+        with:
+          path: perception/public/data/av2
+          key: av2-${{ hashFiles('perception/scripts/fetch-argoverse.mjs', 'perception/scripts/convert-feather.mjs') }}
+
+      - name: Mirror the Argoverse log slice
+        working-directory: perception
+        run: npm run fetch-data
+
+      - name: Download the model weights
+        working-directory: perception
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p public/data/models
+          gh release download "$PAGES_MODELS" --repo "$GITHUB_REPOSITORY" --pattern pages-models.tar --output - \
+            | tar -x -C public/data/models
+
+      - name: Build
+        working-directory: perception
+        env:
+          PAGES_BASE: /${{ github.event.repository.name }}/
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          npm run build
+          node scripts/prepare-pages.mjs dist
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: perception/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

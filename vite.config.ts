@@ -4,6 +4,8 @@ import {defineConfig} from 'vite';
 
 // https://vite.dev/config/
 export default defineConfig({
+  // GitHub Pages serves the build under /<repo>/; the deploy workflow sets PAGES_BASE.
+  base: process.env.PAGES_BASE ?? '/',
   plugins: [react(), babel({presets: [reactCompilerPreset()]})],
   optimizeDeps: {
     // The toolkit entry points are large barrels. Naming them lets Vite bundle each once up front

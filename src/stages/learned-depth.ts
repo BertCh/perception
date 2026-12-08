@@ -14,7 +14,7 @@ import {WORK_PIXELS, type RigCamera} from '../perception/rig';
 import {cameraMembershipFlags, DepthCarry, type DepthCarryPlacement, type DepthRaster} from './depth-carry';
 
 /** Served from the gitignored mirror: see DATA.md for how the shards are produced. */
-export const MOGE_WEIGHTS_URL = '/data/models/moge-2-vits/';
+export const MOGE_WEIGHTS_URL = `${import.meta.env.BASE_URL}data/models/moge-2-vits/`;
 const LAYOUT_FILE = 'moge-2-vits-normal-layout.json';
 
 export type MoGeWeights = {

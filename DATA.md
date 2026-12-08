@@ -11,7 +11,8 @@ The demo replays one log of the [Argoverse 2 Sensor dataset](https://www.argover
 Argoverse 2 is licensed **CC BY-NC-SA 4.0**. That means non-commercial use, attribution, and the
 same licence on anything derived from the data. Nothing from the dataset is in this repository:
 `public/data` is gitignored. Do not commit the mirror or publish a build that contains it outside
-those terms.
+those terms. The GitHub Pages deployment (below) is a non-commercial demo and shows the dataset's
+attribution and licence in the app.
 
 ### Fetching the mirror
 
@@ -89,3 +90,21 @@ python3 scripts/convert-promptda.py
 
 Model weights carry their own licences, separate from the data's. Do not commit them or publish
 them in a build without their licence and attribution.
+
+## GitHub Pages
+
+`.github/workflows/pages.yml` builds and deploys the demo, with its data, on every push to `main`.
+Nothing from the dataset or the weights goes into git:
+
+- It checks out the toolkit beside the repo at `TOOLKIT_REF` and builds it. Bump that commit to
+  deploy against a newer toolkit.
+- It runs `npm run fetch-data`, which mirrors the log slice from the Argoverse S3 bucket, and
+  caches the mirror between runs.
+- It downloads `pages-models.tar` from the `pages-models-v1` release of this repository: the
+  converted `moge-2-vits/` and `promptda-vits/` shards with a `NOTICE.md` giving each model's
+  source and licence. To update the weights, pack a new archive from `public/data/models`
+  (`tar -cf pages-models.tar NOTICE.md moge-2-vits promptda-vits`), publish it as a new release,
+  and change `PAGES_MODELS`.
+- It builds with `PAGES_BASE=/<repo>/`, then `scripts/prepare-pages.mjs` drops the files the app
+  never reads (raw checkpoints, unused models, Feather tables that have Arrow copies) and fails
+  the build if a file is over 100 MB or the site is over 1 GB. The site is about 570 MB.
